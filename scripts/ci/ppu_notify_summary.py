@@ -44,7 +44,7 @@ PHASES = (
     "startup",
     "gsm8k_score vs golden",
     "micro_e2e",
-    "forward performance",
+    "lightweight performance regression",
     "cleanup",
     "private_retention",
     "model_cache_check",
