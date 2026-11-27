@@ -82,11 +82,11 @@ from pathlib import Path
 ) = sys.argv[1:]
 if not re.fullmatch(r"[0-9a-f]{40}", checkout):
     raise SystemExit("Recipe provenance requires exact checkout commit SHA")
-if tier not in {"fast_sanity", "model_sanity", "lite_perf"} or require_pr not in {"true", "false"}:
+if tier not in {"fast_sanity", "model_sanity", "light_perf"} or require_pr not in {"true", "false"}:
     raise SystemExit("Invalid recipe tier or PR artifact mode")
 if skip_wheel_install not in {"true", "false"}:
     raise SystemExit("Invalid skip wheel install mode")
-if tier == "lite_perf" and (require_pr == "true" or skip_wheel_install == "true"):
+if tier == "light_perf" and (require_pr == "true" or skip_wheel_install == "true"):
     raise SystemExit("Lightweight performance regression requires exact SAIL and vLLM wheels")
 if image_digest and not re.fullmatch(r"@sha256:[0-9a-f]{64}", image_digest):
     raise SystemExit("Invalid runtime image digest")
@@ -176,9 +176,9 @@ try:
     if manifest is not None:
         provenance["commits"] = {name: manifest["commits"][name] for name in ("vllm", "vllm-sail")}
         provenance["wheels"] = manifest["wheels"]
-    if tier == "lite_perf":
+    if tier == "light_perf":
         provenance["runner_sources"].append(
-            source_record("scripts/ci/ppu_recipe_lite_perf.py")
+            source_record("scripts/ci/ppu_recipe_light_perf.py")
         )
     if image_digest:
         provenance["runtime_image_digest"] = image_digest
@@ -201,7 +201,7 @@ fi
 
 record_phase runtime_dependencies
 image_stack="/tmp/ppu-recipe-image-stack.json"
-if [[ "${TIER}" == "lite_perf" ]]; then
+if [[ "${TIER}" == "light_perf" ]]; then
     image_stack="${RESULTS_DIR}/image-stack.json"
 fi
 export PIP_CONSTRAINT="/tmp/ppu-recipe-image-constraints.txt"
@@ -313,8 +313,8 @@ if provenance_path.is_file() and not provenance_path.is_symlink():
 PY
 
 record_phase model_cache_check
-if [[ "${TIER}" == "lite_perf" && "${PPU_LITE_PERF_CAPTURE_BASELINE:-false}" == "true" && -n "${PPU_LITE_PERF_LOCAL_CHECKPOINT:-}" ]]; then
-    test -r "${PPU_LITE_PERF_LOCAL_CHECKPOINT}/config.json"
+if [[ "${TIER}" == "light_perf" && "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" == "true" && -n "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT:-}" ]]; then
+    test -r "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT}/config.json"
 else
     python - "${MODEL_ID}" <<'PY'
 import sys
@@ -327,16 +327,16 @@ fi
 record_phase recipe_validation
 python "${ROOT_DIR}/scripts/ci/ppu_recipe.py" validate --all --require-vllm-parser
 
-if [[ "${TIER}" == "lite_perf" ]]; then
-    record_phase lite_perf_measurement
+if [[ "${TIER}" == "light_perf" ]]; then
+    record_phase light_perf_measurement
     capture_args=()
-    if [[ "${PPU_LITE_PERF_CAPTURE_BASELINE:-false}" == "true" ]]; then
+    if [[ "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" == "true" ]]; then
         capture_args+=(--capture-baseline)
-        if [[ -n "${PPU_LITE_PERF_LOCAL_CHECKPOINT:-}" ]]; then
-            capture_args+=(--local-checkpoint "${PPU_LITE_PERF_LOCAL_CHECKPOINT}")
+        if [[ -n "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT:-}" ]]; then
+            capture_args+=(--local-checkpoint "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT}")
         fi
     fi
-    exec python "${ROOT_DIR}/scripts/ci/ppu_recipe_lite_perf.py" run \
+    exec python "${ROOT_DIR}/scripts/ci/ppu_recipe_light_perf.py" run \
         --recipe "${ROOT_DIR}/${RECIPE_PATH}" --policy "${ROOT_DIR}/${POLICY_PATH}" \
         --results-dir "${RESULTS_DIR}/results" --image-stack "${image_stack}" \
         "${capture_args[@]}"

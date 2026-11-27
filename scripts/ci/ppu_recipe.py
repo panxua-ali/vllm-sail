@@ -69,7 +69,7 @@ _STRAY_SCAN_PRUNE_DIRS = frozenset(
     }
 )
 POLICY_TIERS = frozenset(
-    {"fast_sanity", "model_sanity", "lite_perf", "nightly", "release"}
+    {"fast_sanity", "model_sanity", "light_perf", "nightly", "release"}
 )
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
@@ -3721,7 +3721,7 @@ def _resolve_recipe_from_doc(
         context=f"{recipe_label}.variants.{eff_variant}",
     )
 
-    if tier == "lite_perf":
+    if tier == "light_perf":
         eff_cache = "disabled"
         eff_dummy = True
         eff_layers = None
@@ -3872,10 +3872,10 @@ def _resolve_recipe_from_doc(
         topo_devices_per_node=int(eff_topology["devices_per_node"]),
         validate_cluster_layout=False,
     )
-    if tier == "lite_perf" and (
+    if tier == "light_perf" and (
         dp_val != 1 or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
     ):
-        raise ValidationError("The lite_perf prefill policy requires a TP recipe")
+        raise ValidationError("The light_perf prefill policy requires a TP recipe")
 
     runtime_env: dict[str, str] = {}
     if needs_dev_mode:
@@ -4740,7 +4740,7 @@ def _validate_stage_cache_rules(
                 )
 
 
-def _validate_lite_perf_groups(groups: Any, *, context: str) -> None:
+def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
     fields = {"max_model_len", "max_num_batched_tokens", "max_num_seqs", "cases"}
     _check_keys(
         groups,
@@ -4885,20 +4885,22 @@ def validate_policy_structure(
                 f"{context}.replaces_legacy_cases requires tiers.model_sanity"
             )
     if tiers:
-        if "lite_perf" in tiers:
-            lite_perf_context = f"{context}.tiers.lite_perf"
-            lite_perf = _check_keys(
-                tiers["lite_perf"],
+        if "light_perf" in tiers:
+            light_perf_context = f"{context}.tiers.light_perf"
+            light_perf = _check_keys(
+                tiers["light_perf"],
                 allowed={"groups"},
                 required={"groups"},
-                context=lite_perf_context,
+                context=light_perf_context,
             )
             if recipe_path is None:
-                raise ValidationError(f"{lite_perf_context} requires a recipe")
-            _validate_lite_perf_groups(lite_perf["groups"], context=lite_perf_context)
+                raise ValidationError(f"{light_perf_context} requires a recipe")
+            _validate_light_perf_groups(
+                light_perf["groups"], context=light_perf_context
+            )
             resolve_recipe(
                 recipe_path,
-                tier="lite_perf",
+                tier="light_perf",
                 variant=policy_variant,
                 hardware=policy["hardware"],
             )
@@ -6336,7 +6338,7 @@ def main(argv: list[str] | None = None) -> int:
     res.add_argument("--recipe", type=Path, required=True)
     res.add_argument("--policy", type=Path, default=None)
     res.add_argument(
-        "--tier", choices=["fast_sanity", "model_sanity", "lite_perf"], default=None
+        "--tier", choices=["fast_sanity", "model_sanity", "light_perf"], default=None
     )
     res.add_argument("--variant", default=None)
     res.add_argument("--hardware", default=None)
