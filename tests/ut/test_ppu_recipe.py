@@ -553,7 +553,7 @@ def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
         else:
             assert effective[key] == value
     fast_matrix = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")
-    assert slug not in {item["key"] for item in fast_matrix["include"]}
+    assert slug in {item["key"] for item in fast_matrix["include"]}
 
 
 def test_resolve_and_validate_variant_overrides_and_policy_variant(
@@ -2899,7 +2899,13 @@ def test_hardware_precision_binding_contract(tmp_path: Path) -> None:
     )
 
     qwen_two_vars = copy.deepcopy(qwen_doc)
-    qwen_two_vars["variants"]["fp8"] = {"precision": "fp8"}
+    qwen_two_vars["variants"]["fp8"] = {
+        "precision": "fp8",
+        "assets": {"model": "qwen3.8-27b-fp8", "tokenizer": "qwen3.8-27b-fp8"},
+        "hf_model_id": "Qwen/Qwen3.8-27B-FP8",
+        "golden_model_key": "qwen3_8_27b_fp8",
+        "served_name": "qwen3.8-27b-fp8",
+    }
     ppu_recipe.validate_serving_recipe_structure(qwen_two_vars, context="qwen_two_vars")
 
     qwen_pol = yaml.safe_load((POLICY_DIR / "models" / "qwen3.8-27b.yaml").read_text())
@@ -3143,6 +3149,8 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
     policy_dir = tmp_path / "tests/ppu/policy/models"
     base_fs = yaml.safe_load((policy_dir / "glm-5.3-decode.yaml").read_text())
+    base_fs["tiers"].pop("model_sanity", None)
+    base_fs.pop("accuracy_gate", None)
 
     ep_pol = copy.deepcopy(base_fs)
     ep_pol["tiers"]["fast_sanity"]["preset"] = "decode_ep"
@@ -4525,3 +4533,683 @@ def test_vllm_dp_env_fallback_crossnode_tp_and_hybrid_headless_contract(
         glm_rec_path.write_text(yaml.safe_dump(bad_ext_doc), encoding="utf-8")
         with pytest.raises(ppu_recipe.ValidationError, match=err_pat):
             ppu_recipe.resolve_recipe(glm_rec_path, preset="decode_ep")
+
+
+def test_qwen38_flash_next_tp4_and_dp_ep_match_legacy_contracts() -> None:
+    recipe = RECIPES_DIR / "Qwen" / "Qwen3.8-Flash-Next.yaml"
+    tp4_policy_path = POLICY_DIR / "models" / "qwen3.8-flash-next.yaml"
+    dpep_policy_path = POLICY_DIR / "models" / "qwen3.8-flash-next-dp8-ep.yaml"
+    catalog = {
+        case["key"]: case
+        for case in json.loads((CI_DIR / "ppu_e2e_models.json").read_text())
+    }
+
+    def flags(args: list[str]) -> dict[str, str | None]:
+        return {name: value for name, value, _ in ppu_recipe._parse_flag_entries(args)}
+
+    # TP4 Fast Sanity uses auto layer override without --enforce-eager or MTP disable.
+    resolved_fs = ppu_recipe.resolve_recipe(
+        recipe, policy_path=tp4_policy_path, tier="fast_sanity"
+    )
+    assert resolved_fs["ppu_count"] == 4
+    assert resolved_fs["preset"] is None
+    assert resolved_fs["layer_override"] == "auto"
+    assert resolved_fs["dummy_weights"] is True
+    assert "--enforce-eager" not in resolved_fs["flags"]
+    assert "--load-format" in resolved_fs["flags"]
+    assert "--speculative-config" in resolved_fs["flags"]
+
+    # TP4 Model Sanity strictly matches legacy qwen3.8-flash-next-tp4.
+    tp4_legacy = catalog["qwen3.8-flash-next-tp4"]
+    resolved_tp4 = ppu_recipe.resolve_recipe(
+        recipe, policy_path=tp4_policy_path, tier="model_sanity"
+    )
+    assert resolved_tp4["ppu_count"] == tp4_legacy["ppu_count"] == 4
+    assert resolved_tp4["hf_model_id"] == tp4_legacy["model_id"]
+    assert resolved_tp4["golden_model_key"] == tp4_legacy["model_key"]
+    assert resolved_tp4["served_name"] == tp4_legacy["served_name"]
+    assert resolved_tp4["server_env"] == tp4_legacy["server_env"]
+    tp4_flags = flags(resolved_tp4["flags"])
+    tp4_legacy_flags = flags(tp4_legacy["server_cmd"][9:])
+    assert set(tp4_flags) == set(tp4_legacy_flags)
+    for key, value in tp4_legacy_flags.items():
+        if key.endswith("-config"):
+            assert json.loads(tp4_flags[key]) == json.loads(value)
+        else:
+            assert tp4_flags[key] == value
+
+    # DP8+EP Model Sanity strictly matches legacy qwen3.8-flash-next-dp-ep.
+    dpep_legacy = catalog["qwen3.8-flash-next-dp-ep"]
+    dpep_matrix = ppu_e2e_select.build_recipe_matrix(
+        "qwen3.8-flash-next-dp8-ep", "model_sanity"
+    )
+    (dpep_entry,) = dpep_matrix["include"]
+    resolved_dpep = ppu_recipe.resolve_recipe(
+        recipe,
+        policy_path=dpep_policy_path,
+        tier="model_sanity",
+        preset=dpep_entry["preset"],
+    )
+    assert dpep_entry["ppu_count"] == resolved_dpep["ppu_count"] == 8
+    assert dpep_entry["preset"] == resolved_dpep["preset"] == "dp_ep_low_latency"
+    assert (
+        dpep_entry["config_digest"]
+        == resolved_dpep["config_digest"]
+        != resolved_tp4["config_digest"]
+    )
+    assert set(dpep_legacy["server_env"].items()) <= set(
+        resolved_dpep["server_env"].items()
+    )
+    assert "--tensor-parallel-size" not in resolved_dpep["flags"]
+    assert "--max-num-seqs" not in resolved_dpep["flags"]
+    assert resolved_dpep["flags"].count("--gpu-memory-utilization") == 1
+    dpep_flags = flags(resolved_dpep["flags"])
+    dpep_legacy_flags = flags(dpep_legacy["server_cmd"][9:])
+    assert set(dpep_flags) - {"--enable-prefix-caching"} == set(dpep_legacy_flags)
+    for key, value in dpep_legacy_flags.items():
+        if key.endswith("-config"):
+            assert json.loads(dpep_flags[key]) == json.loads(value)
+        else:
+            assert dpep_flags[key] == value
+
+    fast_matrix = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+    fast_keys = {item["key"] for item in fast_matrix}
+    assert "qwen3.8-flash-next" in fast_keys
+    assert "qwen3.8-flash-next-dp8-ep" in fast_keys
+
+
+def test_multivariant_isolation_guard_and_allow_shared_fields() -> None:
+    glm_doc = yaml.safe_load((RECIPES_DIR / "zai-org" / "GLM-5.3.yaml").read_text())
+    ppu_recipe.validate_serving_recipe_structure(glm_doc, context="glm_control")
+
+    # 1. Silent inheritance (omitting any isolated field on a non-default variant) fails closed.
+    for missing_field in ("assets", "hf_model_id", "golden_model_key", "served_name"):
+        bad = copy.deepcopy(glm_doc)
+        bad["variants"]["fp8_channel"].pop(missing_field)
+        with pytest.raises(
+            ppu_recipe.ValidationError,
+            match=rf"requires explicit '{missing_field}' on non-default variant 'fp8_channel'",
+        ):
+            ppu_recipe.validate_serving_recipe_structure(bad, context="missing_field")
+
+    # 2. Explicit duplication of default/top-level values without allow_shared_fields fails closed.
+    dup_assets = copy.deepcopy(glm_doc)
+    dup_assets["variants"]["fp8_channel"]["assets"] = copy.deepcopy(
+        glm_doc["ppu"]["assets"]
+    )
+    with pytest.raises(ppu_recipe.ValidationError, match=r"assets\.model.*duplicates"):
+        ppu_recipe.validate_serving_recipe_structure(dup_assets, context="dup_assets")
+
+    for field, dup_val in (
+        ("hf_model_id", glm_doc["ppu"]["hf_model_id"]),
+        ("golden_model_key", glm_doc["ppu"]["golden_model_key"]),
+        ("served_name", glm_doc["ppu"]["served_name"]),
+    ):
+        dup = copy.deepcopy(glm_doc)
+        dup["variants"]["fp8_channel"][field] = dup_val
+        with pytest.raises(
+            ppu_recipe.ValidationError, match=rf"{field}.*duplicates default/top-level"
+        ):
+            ppu_recipe.validate_serving_recipe_structure(dup, context=f"dup_{field}")
+
+    # 3. Colliding values between two non-default variants fail closed.
+    sibling_dup = copy.deepcopy(glm_doc)
+    sibling_dup["variants"]["w8a8_int8"]["served_name"] = sibling_dup["variants"][
+        "fp8_channel"
+    ]["served_name"]
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"served_name.*duplicates variant '(?:fp8_channel|w8a8_int8)'",
+    ):
+        ppu_recipe.validate_serving_recipe_structure(sibling_dup, context="sibling_dup")
+
+    # 4. Unsupported or duplicate allow_shared_fields fail closed.
+    bad_exempt = copy.deepcopy(glm_doc)
+    bad_exempt["variants"]["fp8_channel"]["allow_shared_fields"] = ["precision"]
+    with pytest.raises(
+        ppu_recipe.ValidationError, match="allow_shared_fields has unsupported field"
+    ):
+        ppu_recipe.validate_serving_recipe_structure(bad_exempt, context="bad_exempt")
+
+    dup_exempt = copy.deepcopy(glm_doc)
+    dup_exempt["variants"]["fp8_channel"]["allow_shared_fields"] = [
+        "served_name",
+        "served_name",
+    ]
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match="allow_shared_fields must not contain duplicates",
+    ):
+        ppu_recipe.validate_serving_recipe_structure(dup_exempt, context="dup_exempt")
+
+    # 5. Positive control: explicit allow_shared_fields permits intentional sharing only for listed fields.
+    shared_ok = copy.deepcopy(glm_doc)
+    shared_ok["variants"]["fp8_channel"].pop("served_name")
+    shared_ok["variants"]["fp8_channel"]["allow_shared_fields"] = ["served_name"]
+    ppu_recipe.validate_serving_recipe_structure(shared_ok, context="shared_ok")
+
+    # Still rejects unexempted fields when only served_name is exempted.
+    shared_ok["variants"]["fp8_channel"].pop("hf_model_id")
+    with pytest.raises(
+        ppu_recipe.ValidationError, match="requires explicit 'hf_model_id'"
+    ):
+        ppu_recipe.validate_serving_recipe_structure(
+            shared_ok, context="partial_exempt"
+        )
+
+    # 6. Fallback identity equivalence & exempted-sibling collision fail closed.
+    fallback_dup = copy.deepcopy(glm_doc)
+    fallback_dup["ppu"].pop("golden_model_key", None)
+    fallback_dup["ppu"].pop("served_name", None)
+    fallback_dup["ppu"].pop("hf_model_id", None)
+    fallback_dup["variants"]["fp8_channel"]["served_name"] = fallback_dup["ppu"][
+        "assets"
+    ]["model"]
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"served_name.*duplicates default/top-level value",
+    ):
+        ppu_recipe.validate_serving_recipe_structure(
+            fallback_dup, context="fallback_dup_served_name"
+        )
+
+    fallback_hf = copy.deepcopy(glm_doc)
+    fallback_hf["ppu"].pop("hf_model_id", None)
+    fallback_hf["variants"]["fp8_channel"]["hf_model_id"] = fallback_hf["model"][
+        "model_id"
+    ]
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"hf_model_id.*duplicates default/top-level value",
+    ):
+        ppu_recipe.validate_serving_recipe_structure(
+            fallback_hf, context="fallback_dup_hf"
+        )
+
+    exempt_collision = copy.deepcopy(glm_doc)
+    exempt_collision["variants"]["fp8_channel"]["allow_shared_fields"] = [
+        "served_name",
+        "assets",
+    ]
+    exempt_collision["variants"]["w8a8_int8"]["served_name"] = exempt_collision[
+        "variants"
+    ]["fp8_channel"]["served_name"]
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"w8a8_int8\.served_name.*duplicates variant 'fp8_channel'",
+    ):
+        ppu_recipe.validate_serving_recipe_structure(
+            exempt_collision, context="exempt_collision"
+        )
+
+
+def test_multivariant_assets_map_runtime_collision_isolation(tmp_path: Path) -> None:
+    glm_path = RECIPES_DIR / "zai-org" / "GLM-5.3.yaml"
+    glm_doc = yaml.safe_load(glm_path.read_text(encoding="utf-8"))
+    rec_path = tmp_path / "GLM-5.3.yaml"
+    rec_path.write_text(yaml.safe_dump(glm_doc, sort_keys=False), encoding="utf-8")
+
+    # 1. Colliding runtime assets_map between w8a8_int8 and fp8_channel fails closed across resolve entries.
+    colliding_map = tmp_path / "colliding_assets.yaml"
+    colliding_map.write_text(
+        yaml.safe_dump(
+            {
+                "glm-5.3-mxfp4": "/models/glm-5.3-mxfp4",
+                "glm-5.3-fp8-channel": "/models/glm-5.3-fp8",
+                "glm-5.3-w8a8-int8": "/models/glm-5.3-fp8",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    for variant_name in ("default", "fp8_channel", "w8a8_int8"):
+        with pytest.raises(
+            ppu_recipe.ValidationError,
+            match=r"assets_map resolves model asset.*colliding with",
+        ):
+            ppu_recipe.resolve_recipe(
+                rec_path,
+                variant=variant_name,
+                assets_map_path=colliding_map,
+            )
+
+    # Trailing slash, dot segments, nested `models:` format, and symlink aliases also collide.
+    slash_nested_map = tmp_path / "slash_nested_assets.yaml"
+    slash_nested_map.write_text(
+        yaml.safe_dump(
+            {
+                "models": {
+                    "glm-5.3-mxfp4": "/models/glm-5.3-mxfp4",
+                    "glm-5.3-fp8-channel": "/models/glm-5.3-fp8",
+                    "glm-5.3-w8a8-int8": "/models/./glm-5.3-fp8/",
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    for variant_name in ("default", "fp8_channel", "w8a8_int8"):
+        with pytest.raises(
+            ppu_recipe.ValidationError,
+            match=r"assets_map resolves model asset.*colliding with",
+        ):
+            ppu_recipe.resolve_recipe(
+                rec_path,
+                variant=variant_name,
+                assets_map_path=slash_nested_map,
+            )
+
+    real_fp8_dir = tmp_path / "real_fp8"
+    real_fp8_dir.mkdir()
+    symlink_int8_dir = tmp_path / "symlink_int8"
+    symlink_int8_dir.symlink_to(real_fp8_dir)
+    symlink_map = tmp_path / "symlink_assets.yaml"
+    symlink_map.write_text(
+        yaml.safe_dump(
+            {
+                "glm-5.3-mxfp4": "/models/glm-5.3-mxfp4",
+                "glm-5.3-fp8-channel": str(real_fp8_dir),
+                "glm-5.3-w8a8-int8": str(symlink_int8_dir),
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"assets_map resolves model asset.*colliding with",
+    ):
+        ppu_recipe.resolve_recipe(
+            rec_path,
+            variant="w8a8_int8",
+            assets_map_path=symlink_map,
+        )
+
+    # 2. Distinct runtime paths pass as positive control.
+    distinct_map = tmp_path / "distinct_assets.yaml"
+    distinct_map.write_text(
+        yaml.safe_dump(
+            {
+                "glm-5.3-mxfp4": "/models/glm-5.3-mxfp4",
+                "glm-5.3-fp8-channel": "/models/glm-5.3-fp8",
+                "glm-5.3-w8a8-int8": "/models/glm-5.3-int8",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_int8 = ppu_recipe.resolve_recipe(
+        rec_path,
+        variant="w8a8_int8",
+        assets_map_path=distinct_map,
+    )
+    assert res_int8["argv"][2] == "/models/glm-5.3-int8"
+
+    # 3. Exempted variant may share checkpoint via assets_map, while unexempted sibling colliding with it fails.
+    exempt_rec = copy.deepcopy(glm_doc)
+    exempt_rec["variants"]["fp8_channel"]["allow_shared_fields"] = ["assets"]
+    exempt_path = tmp_path / "GLM-5.3-exempt.yaml"
+    exempt_path.write_text(
+        yaml.safe_dump(exempt_rec, sort_keys=False), encoding="utf-8"
+    )
+    shared_ok_map = tmp_path / "shared_ok_assets.yaml"
+    shared_ok_map.write_text(
+        yaml.safe_dump(
+            {
+                "glm-5.3-mxfp4": "/models/glm-5.3-shared",
+                "glm-5.3-fp8-channel": "/models/glm-5.3-shared",
+                "glm-5.3-w8a8-int8": "/models/glm-5.3-int8",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_fp8_shared = ppu_recipe.resolve_recipe(
+        exempt_path,
+        variant="fp8_channel",
+        assets_map_path=shared_ok_map,
+    )
+    assert res_fp8_shared["argv"][2] == "/models/glm-5.3-shared"
+
+    shared_collide_map = tmp_path / "shared_collide_assets.yaml"
+    shared_collide_map.write_text(
+        yaml.safe_dump(
+            {
+                "glm-5.3-mxfp4": "/models/glm-5.3-mxfp4",
+                "glm-5.3-fp8-channel": "/models/glm-5.3-shared",
+                "glm-5.3-w8a8-int8": "/models/glm-5.3-shared",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"w8a8_int8: assets_map resolves.*colliding with variant 'fp8_channel'",
+    ):
+        ppu_recipe.resolve_recipe(
+            exempt_path,
+            variant="w8a8_int8",
+            assets_map_path=shared_collide_map,
+        )
+
+
+def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs/other.yaml").write_text(
+        "schema_version: custom/v1\nfoo: bar\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
+
+    # Positive control: clean tree passes validate --all and direct scan.
+    assert ppu_recipe.scan_stray_serving_recipes(tmp_path) == []
+    assert ppu_recipe.main(["validate", "--all", "--vllm-parser", "skip"]) == 0
+
+    valid_recipe = (tmp_path / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").read_text(
+        encoding="utf-8"
+    )
+
+    # 1. Stray ppu-serving/v1 under candidate_case/ fails validate --all & direct validate_paths.
+    stray = tmp_path / "tests/ppu/candidate_case/light_perf/Qwen3.8-27B.yaml"
+    stray.parent.mkdir(parents=True)
+    stray.write_text(valid_recipe, encoding="utf-8")
+    with pytest.raises(ppu_recipe.ValidationError, match="stray 'ppu-serving/v1'"):
+        ppu_recipe.validate_paths(
+            ppu_recipe._discover_default_paths(tmp_path),
+            vllm_parser_mode="skip",
+            check_repo_stray_recipes=True,
+        )
+    with pytest.raises(ppu_recipe.ValidationError, match="must reside under"):
+        ppu_recipe.validate_paths([stray], vllm_parser_mode="skip")
+    stray.unlink()
+
+    # 2. Multi-document YAML outside recipes/ containing ppu-serving/v1 fails closed.
+    multi = tmp_path / "configs/multi.yml"
+    multi.write_text("---\nfoo: 1\n---\n" + valid_recipe, encoding="utf-8")
+    with pytest.raises(ppu_recipe.ValidationError, match="configs/multi.yml"):
+        ppu_recipe.scan_stray_serving_recipes(tmp_path)
+    multi.unlink()
+
+    # 3. Misnamed .yml inside recipes/ is rejected so it cannot bypass *.yaml discovery.
+    bad_ext = tmp_path / "tests/ppu/recipes/Qwen/Stray.yml"
+    bad_ext.write_text(valid_recipe, encoding="utf-8")
+    with pytest.raises(ppu_recipe.ValidationError, match="Stray.yml"):
+        ppu_recipe.scan_stray_serving_recipes(tmp_path)
+    bad_ext.unlink()
+
+    # 4. Unicode-escaped schema_version outside recipes/ (in .yaml, .yml, and multi-doc) fails closed.
+    escaped_recipe = valid_recipe.replace(
+        "schema_version: ppu-serving/v1",
+        'schema_version: "ppu-serving\\u002fv1"',
+        1,
+    )
+    for rel in (
+        "configs/escaped.yaml",
+        "configs/escaped.yml",
+        "configs/escaped_multi.yml",
+    ):
+        target = tmp_path / rel
+        content = (
+            escaped_recipe
+            if "multi" not in rel
+            else "---\nfoo: 1\n---\n" + escaped_recipe
+        )
+        target.write_text(content, encoding="utf-8")
+        with pytest.raises(ppu_recipe.ValidationError, match=rel):
+            ppu_recipe.scan_stray_serving_recipes(tmp_path)
+        target.unlink()
+
+    # 5. Hidden dotfile inside recipes/ containing ppu-serving/v1 is also rejected.
+    hidden = tmp_path / "tests/ppu/recipes/Qwen/.hidden.yaml"
+    hidden.write_text(escaped_recipe, encoding="utf-8")
+    with pytest.raises(ppu_recipe.ValidationError, match=r"\.hidden\.yaml"):
+        ppu_recipe.scan_stray_serving_recipes(tmp_path)
+    hidden.unlink()
+
+    # 6. Multi-doc with leading custom YAML tag (!Ref) + quoted/escaped subsequent recipe fails closed across all entrypoints.
+    quoted_unescaped = valid_recipe.replace(
+        "schema_version: ppu-serving/v1",
+        '"schema_version": ppu-serving/v1',
+        1,
+    )
+    quoted_escaped = valid_recipe.replace(
+        "schema_version: ppu-serving/v1",
+        '"schema_version": "ppu-serving\\u002fv1"',
+        1,
+    )
+    flow_doc = yaml.safe_load(valid_recipe)
+    flow_escaped = json.dumps(flow_doc, ensure_ascii=True).replace(
+        '"ppu-serving/v1"',
+        '"ppu-serving\\u002fv1"',
+        1,
+    )
+    for rel, body in (
+        (
+            "configs/tag_unescaped.yml",
+            "---\nref: !Ref CommonSetting\n---\n" + quoted_unescaped,
+        ),
+        (
+            "configs/tag_escaped.yaml",
+            "---\nref: !Ref CommonSetting\n---\n" + quoted_escaped,
+        ),
+        ("configs/jinja_broken.yml", "---\nfoo: {{ broken }\n---\n" + quoted_escaped),
+        (
+            "configs/jinja_broken_inline_flow.yml",
+            "---\nfoo: {{ broken }\n--- " + flow_escaped + "\n",
+        ),
+    ):
+        target = tmp_path / rel
+        target.write_text(body, encoding="utf-8")
+        with pytest.raises(ppu_recipe.ValidationError, match=rel):
+            ppu_recipe.scan_stray_serving_recipes(tmp_path)
+        with pytest.raises(ppu_recipe.ValidationError, match=rel):
+            ppu_recipe.main(["validate", "--vllm-parser", "skip"])
+        with pytest.raises(ppu_recipe.ValidationError, match=rel):
+            ppu_recipe.main(["validate", "--all", "--vllm-parser", "skip"])
+        target.unlink()
+
+    # Positive control: multi-doc with custom !Ref tag and non-serving schema passes.
+    benign_tag = tmp_path / "configs/tag_benign.yaml"
+    benign_tag.write_text(
+        '---\nref: !Ref CommonSetting\n---\n"schema_version": custom/v1\n',
+        encoding="utf-8",
+    )
+    assert ppu_recipe.scan_stray_serving_recipes(tmp_path) == []
+    assert ppu_recipe.main(["validate", "--all", "--vllm-parser", "skip"]) == 0
+    benign_tag.unlink()
+
+
+def test_resolved_command_diff_and_pr_template(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base_dir = tmp_path / "base"
+    head_dir = tmp_path / "head"
+    shutil.copytree(ROOT / "tests/ppu", base_dir / "tests/ppu")
+    shutil.copytree(ROOT / "tests/ppu", head_dir / "tests/ppu")
+
+    # 1. Unchanged trees with --only-when-changed emit empty string.
+    assert (
+        ppu_recipe.render_resolved_diff_markdown(
+            base_root=base_dir,
+            head_root=head_dir,
+            only_when_changed=True,
+            include_signoff_hint=True,
+        )
+        == ""
+    )
+
+    # 2. Modify recipe flag/env and policy tier; verify diff table & sign-off checklist.
+    qwen_head = head_dir / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+    qwen_doc = yaml.safe_load(qwen_head.read_text(encoding="utf-8"))
+    qwen_doc["ppu"]["topology"]["devices_per_node"] = 4
+    qwen_doc["model"]["base_args"] = [
+        "--tensor-parallel-size",
+        "4",
+        "--max-model-len",
+        "32768",
+        "--trust-remote-code",
+    ]
+    qwen_doc["model"]["base_env"] = {"VLLM_ENGINE_READY_TIMEOUT_S": "4800"}
+    qwen_head.write_text(yaml.safe_dump(qwen_doc, sort_keys=False), encoding="utf-8")
+
+    qwen_pol_head = head_dir / "tests/ppu/policy/models/qwen3.8-27b.yaml"
+    qwen_pol_doc = yaml.safe_load(qwen_pol_head.read_text(encoding="utf-8"))
+    glm_pol_doc = yaml.safe_load(
+        (head_dir / "tests/ppu/policy/models/glm-5.3.yaml").read_text(encoding="utf-8")
+    )
+    qwen_pol_doc["accuracy_gate"] = copy.deepcopy(glm_pol_doc["accuracy_gate"])
+    qwen_pol_doc["tiers"]["model_sanity"] = copy.deepcopy(
+        glm_pol_doc["tiers"]["model_sanity"]
+    )
+    for stage in qwen_pol_doc["tiers"]["model_sanity"]["stages"]:
+        stage.pop("preset", None)
+    qwen_pol_head.write_text(
+        yaml.safe_dump(qwen_pol_doc, sort_keys=False), encoding="utf-8"
+    )
+
+    diff_md = ppu_recipe.render_resolved_diff_markdown(
+        base_root=base_dir,
+        head_root=head_dir,
+        only_when_changed=True,
+        include_signoff_hint=True,
+    )
+    assert "## Resolved Command Diff (base -> head)" in diff_md
+    assert "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml" in diff_md
+    assert "--tensor-parallel-size 2" in diff_md
+    assert "--tensor-parallel-size 4" in diff_md
+    assert "+ VLLM_ENGINE_READY_TIMEOUT_S=4800" in diff_md
+    assert "`—` -> `model_sanity`" in diff_md
+    assert "### Model Recipe Sign-off Checklist" in diff_md
+
+    # 3. Notes-only metadata edit reports no resolved changes without error.
+    meta_head = tmp_path / "meta_head"
+    shutil.copytree(ROOT / "tests/ppu", meta_head / "tests/ppu")
+    glm_meta = meta_head / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"
+    glm_doc = yaml.safe_load(glm_meta.read_text(encoding="utf-8"))
+    glm_doc["notes"] = (glm_doc.get("notes", "") + " Updated note.").strip()
+    glm_meta.write_text(yaml.safe_dump(glm_doc, sort_keys=False), encoding="utf-8")
+    meta_md = ppu_recipe.render_resolved_diff_markdown(
+        base_root=base_dir,
+        head_root=meta_head,
+        only_when_changed=True,
+    )
+    assert "_No resolved argv, env, or tier changes" in meta_md
+
+    # 4. Real git commit comparison via CLI `diff --base-ref`.
+    git_repo = tmp_path / "git_repo"
+    shutil.copytree(ROOT / "tests/ppu", git_repo / "tests/ppu")
+    subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=git_repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=git_repo, check=True
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True)
+    subprocess.run(
+        ["git", "commit", "-q", "--no-verify", "-m", "base"], cwd=git_repo, check=True
+    )
+    base_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, text=True
+    ).strip()
+    shutil.copy2(qwen_head, git_repo / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml")
+    cli_md = ppu_recipe.render_resolved_diff_markdown(
+        base_ref=base_sha,
+        repo_root=git_repo,
+        only_when_changed=True,
+    )
+    assert "--tensor-parallel-size 4" in cli_md
+
+    rc = ppu_recipe.main(
+        [
+            "diff",
+            "--base-root",
+            str(base_dir),
+            "--head-root",
+            str(head_dir),
+            "--only-when-changed",
+        ]
+    )
+    assert rc == 0
+    assert "Resolved Command Diff" in capsys.readouterr().out
+
+    # 5. PR template contains the 3-item Model Recipe Sign-off checklist.
+    tpl = (ROOT / ".github/pull_request_template.md").read_text(encoding="utf-8")
+    for required in (
+        "Model Recipe Sign-off",
+        "Resolved Command Diff",
+        "HTTP 200",
+        "replaces_legacy_cases",
+    ):
+        assert required in tpl
+
+    # 6. Redaction error never leaks raw private IP literals in diagnostics.
+    leak_base = tmp_path / "leak_base"
+    shutil.copytree(ROOT / "tests/ppu", leak_base / "tests/ppu")
+    qwen_leak = leak_base / "tests/ppu/recipes/Qwen/10.24.3.8.yaml"
+    qwen_leak.write_text(
+        (leak_base / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ppu_recipe.ValidationError, match="ipv4_literal") as exc_info:
+        ppu_recipe.render_resolved_diff_markdown(
+            base_root=leak_base,
+            head_root=base_dir,
+            only_when_changed=True,
+        )
+    assert "10.24.3.8" not in str(exc_info.value)
+
+    args_leak_base = tmp_path / "args_leak_base"
+    shutil.copytree(ROOT / "tests/ppu", args_leak_base / "tests/ppu")
+    qwen_args_leak = args_leak_base / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+    qwen_args_doc = yaml.safe_load(qwen_args_leak.read_text(encoding="utf-8"))
+    qwen_args_doc["model"]["base_args"] = [
+        *qwen_args_doc["model"]["base_args"],
+        "--tokenizer-mode",
+        "http://10.24.3.8/models",
+    ]
+    qwen_args_leak.write_text(
+        yaml.safe_dump(qwen_args_doc, sort_keys=False), encoding="utf-8"
+    )
+    args_diff_md = ppu_recipe.render_resolved_diff_markdown(
+        base_root=args_leak_base,
+        head_root=base_dir,
+        only_when_changed=True,
+    )
+    assert "10.24.3.8" not in args_diff_md
+
+
+def test_all_model_sanity_policies_match_committed_890p_goldens() -> None:
+    from tests.e2e.models import _accuracy_gate as accuracy_gate
+
+    matrix = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
+    assert len(matrix) == 13
+    for item in matrix:
+        policy_path = ROOT / item["policy_path"]
+        recipe_path = ROOT / item["recipe_path"]
+        pol_doc = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+        resolved = ppu_recipe.resolve_recipe(
+            recipe_path, policy_path=policy_path, tier="model_sanity"
+        )
+        stages = {st["kind"]: st for st in pol_doc["tiers"]["model_sanity"]["stages"]}
+        golden_file = (
+            ROOT
+            / "tests"
+            / "e2e"
+            / "models"
+            / "_golden"
+            / accuracy_gate.golden_filename(resolved["golden_model_key"], "890p")
+        )
+        assert golden_file.is_file(), (
+            f"Missing 890p golden for {item['key']}: {golden_file}"
+        )
+        golden = accuracy_gate.read_golden(golden_file)
+        assert accuracy_gate.check_golden_identity(
+            golden, chip="890p", checkpoint_tail=resolved["hf_model_id"]
+        ) == (True, None)
+        assert accuracy_gate.check_generation_config(
+            golden, stages["evalscope"]["generation"]
+        ) == (True, None)
