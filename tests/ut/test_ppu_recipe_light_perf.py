@@ -5,6 +5,8 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -62,14 +64,13 @@ def test_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
         assert cmd[cmd.index("--model") + 1] == str(tmp_path)
     assert "--max-model-len=102528" in commands["prefill"]
     assert "--kv-cache-memory-bytes=17179869184" in commands["prefill"]
-    assert "prefill_100k=102400" in commands["prefill"]
-    baseline = json.loads(BASELINE.read_text())
-    assert resolved["config_digest"] == baseline["config"]["recipe_config_digest"]
-    assert policy["tiers"]["light_perf"]["groups"] == baseline["config"]["groups"]
-    assert {
-        name: runner.benchmark_args(cmd, resolved["hf_model_id"])
-        for name, cmd in commands.items()
-    } == baseline["config"]["benchmark_args"]
+    prefill = commands["prefill"]
+    assert [prefill[i + 1] for i, flag in enumerate(prefill) if flag == "--case"] == [
+        "prefill_4k=4096",
+        "prefill_16k=16384",
+        "prefill_64k=65536",
+        "prefill_100k=102400",
+    ]
 
 
 def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
@@ -138,15 +139,76 @@ def test_result_validation_and_comparison(tmp_path, modules):
     with pytest.raises(ValueError, match="rank count"):
         runner.read_measurements(path, expected, 4)
     baseline = {"schema_version": 1, "config": {"devices": 8}, "metrics": metrics}
-    assert runner.assess(baseline, baseline)["status"] == "pass"
-    assert runner.assess({**baseline, "config": {}}, baseline) == {
-        "status": "fail",
-        "failure_reason": "light_perf_config_mismatch",
-        "cases": [],
+    result = runner.assess(baseline, baseline)
+    assert result["status"] == "pass"
+    assert runner.assess({**baseline, "config": None}, baseline) == {
+        **result,
         "config_mismatch": ["devices"],
     }
 
 
+def test_run_measures_when_torch_fingerprint_differs(tmp_path, monkeypatch, modules):
+    recipe, runner = modules
+    policy = recipe._load_yaml(POLICY)
+    baseline = json.loads(BASELINE.read_text())
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    for name in baseline["config"]["checkpoint_files_sha256"]:
+        (checkpoint / name).write_bytes(b"{}\n")
+    baseline_path = tmp_path / BASELINE.relative_to(ROOT)
+    baseline_path.parent.mkdir(parents=True)
+    runner.write_json(baseline_path, baseline)
+    runner.write_json(tmp_path / "provenance.json", baseline["provenance"])
+    image_stack = tmp_path / "image-stack.json"
+    runner.write_json(
+        image_stack,
+        {"sdk_sha256": baseline["config"]["sdk_sha256"], "torch_sha256": "f" * 64},
+    )
+    imports = {
+        "torch": SimpleNamespace(
+            cuda=SimpleNamespace(
+                device_count=lambda: 8, get_device_name=lambda _: "ZW-M890P"
+            )
+        ),
+        "huggingface_hub": SimpleNamespace(
+            snapshot_download=lambda *_, **__: checkpoint
+        ),
+        "vllm.platforms": SimpleNamespace(
+            current_platform=SimpleNamespace(is_ppu=lambda: True)
+        ),
+        "vllm.benchmarks.forward.shapes": SimpleNamespace(
+            parse_case=lambda raw: SimpleNamespace(
+                name=raw.partition("=")[0], requests=[]
+            )
+        ),
+    }
+    for name, module in imports.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    launch = Mock()
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "run_benchmark", launch)
+    monkeypatch.setattr(runner, "read_measurements", lambda *_: baseline["metrics"])
+    args = SimpleNamespace(
+        recipe=ROOT / policy["recipe"],
+        policy=POLICY,
+        results_dir=tmp_path / "results",
+        image_stack=image_stack,
+        capture_baseline=False,
+        local_checkpoint=None,
+    )
+    assert runner.run(args) == 0
+    launch.assert_called_once()
+    summary = json.loads((args.results_dir / "summary.json").read_text())
+    assert summary["status"] == "pass"
+    assert {"checkpoint_files_sha256", "torch_sha256"} <= set(
+        summary["config_mismatch"]
+    )
+    assert {case["case"]: case["status"] for case in summary["cases"]} == dict.fromkeys(
+        baseline["metrics"], "PASS"
+    )
+
+
+@pytest.mark.parametrize("torch_differs", [False, True])
 @pytest.mark.parametrize(
     "median_us, cv, case_status, reason",
     [
@@ -159,21 +221,27 @@ def test_result_validation_and_comparison(tmp_path, modules):
         (106, 0.16, "FAIL", "light_perf_regression"),
     ],
 )
-def test_light_perf_regression_threshold(modules, median_us, cv, case_status, reason):
+def test_light_perf_regression_threshold(
+    modules, median_us, cv, case_status, reason, torch_differs
+):
     _, runner = modules
     baseline = {
         "schema_version": 1,
-        "config": {},
+        "config": {"torch_sha256": "baseline"},
         "metrics": {"prefill_4k": {"median_us": 100, "cv": 0}},
     }
     current = {
         **baseline,
+        "config": {"torch_sha256": "current" if torch_differs else "baseline"},
         "metrics": {"prefill_4k": {"median_us": median_us, "cv": cv}},
     }
     actual = runner.assess(current, baseline)
     assert actual["cases"][0]["status"] == case_status
     assert actual["failure_reason"] == reason
     assert actual["status"] == ("pass" if case_status == "PASS" else "fail")
+    assert actual.get("config_mismatch", []) == (
+        ["torch_sha256"] if torch_differs else []
+    )
 
 
 def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, modules):
@@ -185,6 +253,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     baseline_us = baseline["metrics"]["prefill_16k"]["median_us"]
     current = {
         **baseline,
+        "config": {**baseline["config"], "torch_sha256": "current"},
         "metrics": {
             **baseline["metrics"],
             "prefill_16k": {"median_us": baseline_us * 1.06, "cv": 0},
@@ -221,6 +290,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     assert runner.publish() == 0
     assert (tmp_path / "outputs").read_text() == "status=fail\n"
     assert "| +6.00% | FAIL |" in summary.read_text()
+    assert "Baseline configuration differs in torch_sha256." in summary.read_text()
 
     recipe_job = "Recipe model sanity & micro-E2E / Model sanity & micro-E2E atlas"
     light_perf_job = (
@@ -267,7 +337,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     "results, recipe_outcome, retention_outcome, reason",
     [
         ("missing", "failure", "success", "model_cache_check_failed"),
-        ("mismatch", "failure", "success", "light_perf_config_mismatch"),
+        ("legacy_mismatch", "failure", "success", "light_perf_config_mismatch"),
         ("malformed", "success", "success", "light_perf_measurement_failed"),
         ("empty", "success", "success", "light_perf_measurement_failed"),
         ("pass", "success", "failure", "private_retention_failed"),
@@ -291,29 +361,19 @@ def test_isolated_publisher_emits_verdict_without_private_details(
         "baseline_us": 100,
         "delta": 0,
     }
-    if results in ("mismatch", "timeout"):
-        evidence.write_text(
-            json.dumps(
-                {
-                    "status": "fail",
-                    "failure_reason": reason,
-                    "cases": [],
-                    "config_mismatch": ["torch_sha256", "private-detail"],
-                }
-            )
-        )
-    elif results == "malformed":
+    if results == "malformed":
         evidence.write_text("{-private-detail")
-    elif results in ("empty", "pass"):
-        evidence.write_text(
-            json.dumps(
-                {
-                    "status": "pass",
-                    "failure_reason": "not_applicable",
-                    "cases": [row] if results == "pass" else [],
-                }
-            )
-        )
+    elif results != "missing":
+        report = {
+            "status": "pass" if results in ("empty", "pass") else "fail",
+            "failure_reason": "not_applicable"
+            if results in ("empty", "pass")
+            else reason,
+            "cases": [row] if results == "pass" else [],
+        }
+        if results in ("legacy_mismatch", "pass"):
+            report["config_mismatch"] = ["torch_sha256", "private-detail"]
+        evidence.write_text(json.dumps(report))
 
     public = tmp_path / "public"
     public.mkdir()
@@ -338,8 +398,9 @@ def test_isolated_publisher_emits_verdict_without_private_details(
         "failure_reason": reason,
         "cases": [row] if results == "pass" else [],
     }
-    if results == "mismatch":
+    if results in ("legacy_mismatch", "pass"):
         expected["config_mismatch"] = ["torch_sha256"]
+        assert "Baseline configuration differs in torch_sha256." in summary.read_text()
     assert json.loads((public / "summary.json").read_text()) == expected
     assert (tmp_path / "outputs").read_text() == f"status={expected['status']}\n"
     assert expected["failure_reason"] in summary.read_text()

@@ -232,18 +232,19 @@ In the **PPU accuracy nightly** Action, set `models` to
 the DeepSeek-V4.1-Flash TP8 prefill cases on eight M890 devices. Future decode
 coverage belongs to DP+EP recipes using the `deepep_low_latency` backend.
 The Actions summary shows the measured latency, baseline and change for every
-shape. The performance job fails if any case's median latency is more than
-5% above its checked-in baseline. The scheduled lane is controlled by
+shape, along with any differences in the runtime or recipe configuration. The
+performance job fails if any case's median latency is more than 5% above its
+checked-in baseline. The scheduled lane is controlled by
 `SCHEDULED_LIGHT_PERF_ENABLED` in `ppu-accuracy-nightly.yaml`.
 
-The recipe container entrypoint can capture a replacement baseline on a
-matching PPU runtime. Set `TIER=light_perf` and
+The recipe container entrypoint can capture a replacement baseline on an
+M890 runtime. Set `TIER=light_perf` and
 `PPU_LIGHT_PERF_CAPTURE_BASELINE=true` with the verified wheels, model cache and
 recipe paths. Keep the raw results under the run directory and commit the
 generated baseline JSON under `tests/e2e/perf/baselines/890p/`.
 `PPU_LIGHT_PERF_LOCAL_CHECKPOINT` can point to the mounted checkpoint export for
-this capture. The baseline records content hashes so Nightly can verify the
-matching model and tokenizer files from its offline cache.
+this capture. Nightly uses the recorded content hashes to report any
+differences in model or tokenizer files alongside the latency results.
 
 ## Reporting issues
 

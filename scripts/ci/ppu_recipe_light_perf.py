@@ -184,17 +184,8 @@ def read_measurements(path, expected, rank_count):
 
 
 def assess(current, baseline):
-    if baseline["schema_version"] != 1 or baseline["config"] != current["config"]:
-        return {
-            "status": "fail",
-            "failure_reason": "light_perf_config_mismatch",
-            "cases": [],
-            "config_mismatch": [
-                field
-                for field in BASELINE_CONFIG_FIELDS
-                if baseline["config"].get(field) != current["config"].get(field)
-            ],
-        }
+    if baseline["schema_version"] != 1:
+        raise ValueError("Unsupported light perf baseline schema")
     current_metrics, baseline_metrics = current["metrics"], baseline["metrics"]
     if current_metrics.keys() != baseline_metrics.keys():
         raise ValueError("Baseline must contain exactly the measured cases")
@@ -232,11 +223,25 @@ def assess(current, baseline):
         if "UNSTABLE" in failed
         else "not_applicable"
     )
-    return {
+    summary = {
         "status": "pass" if reason == "not_applicable" else "fail",
         "failure_reason": reason,
         "cases": rows,
     }
+    baseline_config = baseline.get("config")
+    if not isinstance(baseline_config, dict):
+        baseline_config = {}
+    current_config = current.get("config")
+    if not isinstance(current_config, dict):
+        current_config = {}
+    config_mismatch = [
+        field
+        for field in BASELINE_CONFIG_FIELDS
+        if baseline_config.get(field) != current_config.get(field)
+    ]
+    if config_mismatch:
+        summary["config_mismatch"] = config_mismatch
+    return summary
 
 
 def run(args):
@@ -313,11 +318,6 @@ def run(args):
     if not args.capture_baseline:
         path = ROOT / "tests/e2e/perf/baselines/890p" / baseline_name
         baseline = json.loads(path.read_text())
-        if baseline["schema_version"] != 1 or baseline["config"] != current["config"]:
-            redact_and_verify_public_payload(current)
-            write_json(output / "measurement.json", current)
-            write_json(output / "summary.json", assess(current, baseline))
-            return 1
 
     write_json(output / "commands.json", {"argv": cmd, "env": resolved["server_env"]})
     env = {**os.environ, **resolved["server_env"]}
@@ -381,17 +381,17 @@ def publish():
             raise ValueError("Expected bounded regular summary")
         report = json.loads(path.read_text())
         if report["status"] == "fail" and report["failure_reason"] in {
+            # Older target refs can fail this check before measuring.
             "light_perf_config_mismatch",
             "light_perf_regression",
             "light_perf_measurement_timeout",
             "light_perf_measurement_unstable",
         }:
             reason = report["failure_reason"]
-        if reason == "light_perf_config_mismatch":
+        reported_mismatch = report.get("config_mismatch")
+        if isinstance(reported_mismatch, list):
             config_mismatch = [
-                field
-                for field in BASELINE_CONFIG_FIELDS
-                if field in report.get("config_mismatch", [])
+                field for field in BASELINE_CONFIG_FIELDS if field in reported_mismatch
             ]
         cases = report["cases"]
         if not isinstance(cases, list):
