@@ -23,11 +23,6 @@ on:
         description: Look for verified native donors before building a PR
         type: boolean
         default: false
-    secrets:
-      ci_registry_username:
-        required: false
-      ci_registry_token:
-        required: false
     outputs:
       image:
         description: Build image recorded for downstream tests
@@ -68,24 +63,11 @@ jobs:
     container:
       image: >-
         ${{ inputs.build_image ||
-        (github.event_name == 'pull_request' && 'download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80') ||
-        'download.t-head.cn/docker_test/vllm:v0.34.0-20261127-834042f' }}
-      credentials:
-        username: >-
-          ${{ github.repository == 'vllm-project/vllm-sail' &&
-          (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
-          (inputs.build_image == '' || inputs.build_image == 'download.t-head.cn/docker_test/vllm:v0.34.0-20261127-834042f') &&
-          secrets.ci_registry_username || '' }}
-        password: >-
-          ${{ github.repository == 'vllm-project/vllm-sail' &&
-          (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
-          (inputs.build_image == '' || inputs.build_image == 'download.t-head.cn/docker_test/vllm:v0.34.0-20261127-834042f') &&
-          secrets.ci_registry_token || '' }}
+        'download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b' }}
     env:
       VLLM_SAIL_BUILD_IMAGE: >-
         ${{ inputs.build_image ||
-        (github.event_name == 'pull_request' && 'download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80') ||
-        'download.t-head.cn/docker_test/vllm:v0.34.0-20261127-834042f' }}
+        'download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b' }}
       VLLM_REF: ${{ inputs.vllm_ref }}
       PYTORCH_SAIL_ARCH: ${{ inputs.pytorch_sail_arch || 'ppu_15;ppu_10' }}
       ARTIFACT_DIR: ${{ github.workspace }}/artifacts

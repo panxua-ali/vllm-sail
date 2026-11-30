@@ -46,11 +46,6 @@ on:
         description: Build wheels only, without pin-UT, model checks or upstream-reuse lanes
         type: boolean
         default: false
-    secrets:
-      ci_registry_username:
-        required: false
-      ci_registry_token:
-        required: false
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
@@ -224,9 +219,6 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/_ppu-build.yaml
-    secrets:
-      ci_registry_username: ${{ secrets.ci_registry_username }}
-      ci_registry_token: ${{ secrets.ci_registry_token }}
     with:
       pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
       resolve_native_donors: ${{ github.event_name == 'pull_request' || inputs.resolve_native_donors }}
