@@ -16,6 +16,10 @@ Registered architectures (cross-checked against the PPU fork):
   fork's ``ppu/mtp.py``.
 * ``DSparkDraftModel`` -> ``vllm_sail.models.deepseek_v4.dspark`` — injects
   the target model's quantization mappings into DSpark's fresh quant config.
+* ``DeepseekV32ForCausalLM`` -> legacy ``deepseek_v2.DeepseekV3ForCausalLM``
+  with the SAIL-adapted INT8/FP8 indexer and upstream checkpoint loading.
+  The newer V3.2 model calls fused FP8 producers and the CUDA indexer
+  directly, bypassing the SAIL indexer adaptations.
 * ``GlmMoeDsaForCausalLM`` / ``DeepseekV32MTPModel`` -> legacy upstream models
   retaining the PPU INT8 indexer with upstream checkpoint loading.
 * ``MiniMaxM3SparseForCausalLM`` / ``MiniMaxM3SparseForConditionalGeneration``
@@ -53,6 +57,9 @@ _REQUIRED_PPU_MODELS: dict[str, str] = {
     ),
     "DSparkV41DraftModel": (
         "vllm_sail.models.deepseek_v41.dspark:DSparkDeepseekV41ForCausalLM"
+    ),
+    "DeepseekV32ForCausalLM": (
+        "vllm.model_executor.models.deepseek_v2:DeepseekV3ForCausalLM"
     ),
     "GlmMoeDsaForCausalLM": (
         "vllm.model_executor.models.deepseek_v2:GlmMoeDsaForCausalLM"

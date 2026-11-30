@@ -194,8 +194,8 @@ to the baseline attention class and logs the closing gate.
 ### GLM-5-Next kpool
 
 On Zhenwu 810E, the INT8 kpool indexer defaults to
-`VLLM_SAIL_KPOOL_DECODE_LOGITS=non_paged` (`paged` is rejected on PPU) and
-guards its dense decode fallback with `VLLM_SAIL_KPOOL_MAX_DENSE_POOLS`. See
+`VLLM_SAIL_KPOOL_DECODE_LOGITS=paged`. Set it to `non_paged` to use the
+gathered-cache fallback, which is bounded by `VLLM_SAIL_KPOOL_MAX_DENSE_POOLS`. See
 [GLM-5-Next kpool variables](environment_variables.md#glm-5-next-kpool).
 
 ### MiniMax M3 SAIL MSA

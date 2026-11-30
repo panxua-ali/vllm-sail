@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
     VLLM_SAIL_FP8_LOAD_POLICY: str | None = None
     VLLM_SAIL_ENABLE_FP8_TO_INT8: bool = False
-    VLLM_SAIL_KPOOL_DECODE_LOGITS: str = "non_paged"
+    VLLM_SAIL_KPOOL_DECODE_LOGITS: str = "paged"
     VLLM_SAIL_KPOOL_MAX_DENSE_POOLS: int = 1 << 21
     VLLM_SAIL_QSA_KERNEL: str = "auto"
     VLLM_SAIL_STEP5_DSA_SCORES: bool = False
@@ -112,7 +112,7 @@ _TRUTHY = ("true", "1", "yes", "on")
 #: Backend names accepted by both MoE and dense GEMM selection.
 GEMM_BACKENDS = ("deepgemm", "acext", "triton")
 GDN_DECODE_KERNELS = ("auto", "cuda", "pla", "triton")
-KPOOL_DECODE_LOGITS_BACKENDS = ("non_paged",)
+KPOOL_DECODE_LOGITS_BACKENDS = ("non_paged", "paged")
 #: Qwen4Exp QSA sparse-attention kernels. ``cuda`` is FA3's QSA path, which only
 #: exists on PPU builds carrying the ``qsa_allow_aiu`` argument.
 QSA_KERNELS = ("auto", "cuda", "triton")
@@ -545,18 +545,14 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         ),
     ),
     # -- GLM-5-Next kpool --------------------------------------------------
-    # Decode-time logits backend for the glm5_next kpool indexer.
-    # ``non_paged`` (default) gathers the pool K cache and uses the non-paged
-    # int8 kernel (same one as prefill). The paged INT8 kernel writes only
-    # part of the logits on PPU, so selecting it is rejected until fixed.
     _choice_spec(
         "VLLM_SAIL_KPOOL_DECODE_LOGITS",
         section="GLM-5-Next kpool",
-        default="non_paged",
+        default="paged",
         choices=KPOOL_DECODE_LOGITS_BACKENDS,
         description=(
             "Decode logits backend for the Zhenwu 810E INT8 kpool indexer; "
-            "only `non_paged` is accepted (`paged` is rejected on PPU)."
+            "`non_paged` selects the gathered-cache fallback."
         ),
     ),
     # Dense decode fallback bound: batch * ceil(max_seq_len / kpool) pools.

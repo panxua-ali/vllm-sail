@@ -64,7 +64,7 @@ python tools/render_env_docs.py --check
 
 | Variable | Default | Values | Aliases | Description |
 | --- | --- | --- | --- | --- |
-| `VLLM_SAIL_KPOOL_DECODE_LOGITS` | `non_paged` | `non_paged` | `VLLM_PPU_KPOOL_DECODE_LOGITS` | Decode logits backend for the Zhenwu 810E INT8 kpool indexer; only `non_paged` is accepted (`paged` is rejected on PPU). |
+| `VLLM_SAIL_KPOOL_DECODE_LOGITS` | `paged` | `non_paged`, `paged` | `VLLM_PPU_KPOOL_DECODE_LOGITS` | Decode logits backend for the Zhenwu 810E INT8 kpool indexer; `non_paged` selects the gathered-cache fallback. |
 | `VLLM_SAIL_KPOOL_MAX_DENSE_POOLS` | `2097152` (`1 << 21`) | positive integer | `VLLM_PPU_KPOOL_MAX_DENSE_POOLS` | Upper bound on `batch * ceil(max_seq_len / kpool)` for the kpool dense decode fallback. |
 
 ## MiniMax M3 SAIL MSA
