@@ -26,10 +26,11 @@ per-parameter MoE loader, so the patch attaches a small
 v1 rejections: EPLB (W4A8 rebalancing changes the kernel's captured inverse
 weight scale), MoE/HC sequence parallelism (the HC-SP path reads
 ``experts.moe_config``, which the mega experts do not expose — the kernel's
-routed output is already complete per rank), TP > 1, and speculative
-decoding. ``mtp.py`` imports the class by value, but the class-attribute
-patches mutate the shared class object, so the draft model sees them
-automatically.
+routed output is already complete per rank), and TP > 1. Speculative decoding
+(MTP) is supported: the MegaMoE kernel treats tokens as opaque rows and the
+verify batch's amplified row count stays within ``max_num_batched_tokens``.
+``mtp.py`` imports the class by value, but the class-attribute patches mutate
+the shared class object, so the draft model sees them automatically.
 """
 
 from __future__ import annotations
@@ -174,11 +175,11 @@ def moe_block_init(
                 "reduce semantics read experts.moe_config, which the mega "
                 "experts do not expose."
             )
-        if vllm_config.speculative_config is not None:
-            raise NotImplementedError(
-                "Qwen4Exp MegaMoE does not support speculative decoding "
-                "(MTP) in v1."
-            )
+        # Speculative decoding is allowed: the MegaMoE kernel treats tokens
+        # as opaque rows, so the draft/verify paths work unchanged. The
+        # verify batch's amplified row count (batch * (num_spec_tokens + 1))
+        # must stay within scheduler max_num_batched_tokens, which the
+        # scheduler already enforces before dispatch.
     self.use_native_mega_moe = use_native_mega_moe
     # PPU MODIFICATION: end
 
