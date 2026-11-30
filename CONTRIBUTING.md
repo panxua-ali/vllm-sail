@@ -134,6 +134,8 @@ use the trusted default-branch `/ci` executor.
 
 The preview route uses the PR merge commit for workflow definitions and source,
 publishes its own wheel artifact, and runs pin UT and Recipe Fast Sanity.
+Same-repository previews use the pinned CI runtime image. Fork previews resolve
+the runtime image configured on the runner.
 Formal `/ci run` keeps its full-artifact reuse path when both wheels and the CI
 inputs match.
 

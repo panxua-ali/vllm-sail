@@ -427,7 +427,8 @@ def test_pr_pipeline_structure():
     runtime = jobs["runtime-image"]
     assert runtime["runs-on"] == "8-ppu-m890p"
     assert runtime["timeout-minutes"] == (
-        "${{ github.event_name == 'pull_request' && 10 || 25 }}"
+        "${{ github.event_name == 'pull_request' && "
+        "github.event.pull_request.head.repo.full_name != github.repository && 10 || 25 }}"
     )
     assert "!inputs.skip_ppu" in runtime["if"]
     assert runtime["outputs"] == {

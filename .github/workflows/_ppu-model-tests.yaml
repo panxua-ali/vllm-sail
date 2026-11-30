@@ -130,7 +130,9 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Set the CI runtime image
-        if: github.event_name != 'pull_request'
+        if: >-
+          ${{ github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository }}
         shell: bash
         env:
           CI_RUNTIME_IMAGE: download.t-head.cn/docker_test/vllm:v0.34.0-20261127-834042f

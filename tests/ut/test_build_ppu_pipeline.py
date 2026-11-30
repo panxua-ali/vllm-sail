@@ -481,6 +481,17 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             "ci_registry_username": "${{ secrets.RELEASE_USERNAME }}",
             "ci_registry_token": "${{ secrets.RELEASE_TOKEN }}",
         }
+    same_repo_preview_workflows = {
+        "_ppu-model-tests.yaml",
+        "_ppu-pin-ut.yaml",
+        "_ppu-recipe-fast-sanity.yaml",
+        "_ppu-upstream-reuse.yaml",
+        "ppu-build-and-test.yaml",
+    }
+    same_repo_image_guard = (
+        "${{ github.event_name != 'pull_request' || "
+        "github.event.pull_request.head.repo.full_name == github.repository }}"
+    )
     for name in (
         "_ppu-accuracy-tests.yaml",
         "_ppu-kernel-perf.yaml",
@@ -499,7 +510,12 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             for step in job.get("steps", [])
             if step.get("name") == "Set the CI runtime image"
         )
-        assert set_image["if"] == "github.event_name != 'pull_request'"
+        expected_image_guard = (
+            same_repo_image_guard
+            if name in same_repo_preview_workflows
+            else "github.event_name != 'pull_request'"
+        )
+        assert set_image["if"] == expected_image_guard
         assert set_image["env"] == {"CI_RUNTIME_IMAGE": image}
         assert "PPU_CI_RUNTIME_IMAGE=%s" in set_image["run"]
     pipeline = yaml.safe_load((WORKFLOW.parent / "ppu-build-and-test.yaml").read_text())

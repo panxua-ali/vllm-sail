@@ -85,8 +85,10 @@ jobs:
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ci-preview'))) }}
     runs-on: 8-ppu-m890p
-    # A cold pull of the full runtime may exceed the Preview budget.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 25 }}
+    # Allow a cold pull of the pinned runtime on same-repository previews.
+    timeout-minutes: >-
+      ${{ github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository && 10 || 25 }}
     env:
       GIT_CONFIG_NOSYSTEM: "1"
     outputs:
@@ -128,7 +130,9 @@ jobs:
           persist-credentials: false
 
       - name: Set the CI runtime image
-        if: github.event_name != 'pull_request'
+        if: >-
+          ${{ github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository }}
         shell: bash
         env:
           CI_RUNTIME_IMAGE: download.t-head.cn/docker_test/vllm:v0.34.0-20261127-834042f
