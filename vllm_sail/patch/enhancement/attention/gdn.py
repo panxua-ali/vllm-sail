@@ -820,7 +820,26 @@ def forward_pla(
     if final_state is not None:
         # vLLM 0.34 scatter_states asserts src[0].is_contiguous(); the layout
         # transpose back to [N, H, DV, DK] must be materialized, not a view.
-        final_state = final_state.transpose(-1, -2).contiguous()
+        final_state_t = final_state.transpose(-1, -2)
+        state_ptr = (
+            state.untyped_storage().data_ptr() if state is not None else None
+        )
+        if (
+            state is not None
+            and state.dtype == final_state_t.dtype
+            and state.is_contiguous()
+            and state.numel() == final_state_t.numel()
+            and state_ptr != final_state.untyped_storage().data_ptr()
+            and (
+                initial_state is None
+                or state_ptr != initial_state.untyped_storage().data_ptr()
+            )
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            final_state = state.view(final_state_t.shape)
+            final_state.copy_(final_state_t)
+        else:
+            final_state = final_state_t.contiguous()
     if core_attn_out is not None:
         o_flat = o.reshape(-1)
         co_flat = core_attn_out.reshape(-1)
@@ -838,6 +857,203 @@ forward_pla = patch(
 )(
     bind_body(
         forward_pla,
+        import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
+    )
+)
+
+
+def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
+    def _warmup_prefill_kernels(
+        self, qkv_or_qkvz: torch.Tensor, v_dim: int
+    ) -> None:
+        """Warm up GDN prefill kernels during V1 profiling.
+
+        During V1 profile runs, ``_forward_core`` returns early because
+        ``attn_metadata`` is ``None``, so the autotuned kernels used by
+        ``chunk_gated_delta_rule`` (e.g. ``solve_tril``,
+        ``chunk_scaled_dot_kkt``) are never invoked.  After profiling,
+        vLLM allocates KV cache using most of the remaining GPU memory.
+        When the first real inference triggers the autotuner it OOMs
+        because there is not enough memory left for benchmarking.
+
+        This method runs minimal forward passes through
+        ``chunk_gated_delta_rule`` with small dummy tensors to force
+        autotuning while GPU memory is still plentiful.  The autotuner
+        results are cached globally, so only the first layer incurs
+        actual benchmarking cost.
+
+        All kernels including ``chunk_fwd_kernel_o`` now use a fixed
+        ``BT = chunk_size`` (64).  A single warmup pass with T = 64
+        is sufficient to populate the autotuner cache.
+
+        The decode path uses ``gdn_aiter_fused_rearrange_sigmoid_gated_delta_rule``
+        which has fixed kernel parameters (no autotuning), so only the
+        prefill (chunked) path needs warming up.
+        """
+        if self._prefill_kernels_warmed_up:
+            return
+        self._prefill_kernels_warmed_up = True
+        if self._exports_checkpoints:
+            # Size the workspace while profiling; it is locked afterwards.
+            current_workspace_manager().get_simultaneous(self._checkpoint_buffer_spec)
+
+        device = qkv_or_qkvz.device
+        dtype = qkv_or_qkvz.dtype
+        num_k_heads = self.num_k_heads // self.tp_size
+        num_v_heads = self.num_v_heads // self.tp_size
+        _, state_dtype = self.get_state_dtype()
+
+        prompt_len = 2
+        pla_sized = (
+            self.gdn_prefill_backend == "pla" and not pla_sized_warmup_done[0]
+        )
+        if pla_sized:
+            scheduler = self.vllm_config.scheduler_config
+            warmup_seqs = max(
+                1,
+                min(
+                    scheduler.max_num_seqs,
+                    scheduler.max_num_batched_tokens // prompt_len,
+                ),
+            )
+            T = warmup_seqs * prompt_len
+        else:
+            warmup_seqs = 1
+            T = FLA_CHUNK_SIZE
+
+        # All kernels use BT = chunk_size, so a single pass with T = chunk_size
+        # is sufficient to populate every autotuner cache. Mirror the real
+        # prefill path here: build q/k/v/g/beta via fused_post_conv_prep and
+        # then run chunk_gated_delta_rule with in-kernel L2 norm disabled.
+        dummy_mixed_qkv = torch.randn(
+            T, qkv_or_qkvz.shape[-1] - v_dim, device=device, dtype=dtype
+        )
+        dummy_a = torch.randn(T, num_v_heads, device=device, dtype=dtype)
+        dummy_b = torch.randn(T, num_v_heads, device=device, dtype=dtype)
+        q, k, v, g, beta = fused_post_conv_prep(
+            conv_output=dummy_mixed_qkv,
+            a=dummy_a,
+            b=dummy_b,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            num_k_heads=num_k_heads,
+            head_k_dim=self.head_k_dim,
+            head_v_dim=self.head_v_dim,
+            apply_l2norm=True,
+            output_g_exp=False,
+        )
+        q = q.unsqueeze(0)
+        k = k.unsqueeze(0)
+        v = v.unsqueeze(0)
+        g = g.unsqueeze(0)
+        beta = beta.unsqueeze(0)
+        state = torch.zeros(
+            warmup_seqs,
+            num_v_heads,
+            self.head_v_dim,
+            self.head_k_dim,
+            device=device,
+            dtype=state_dtype,
+        )
+        if pla_sized:
+            cu_seqlens = torch.arange(
+                0, T + 1, prompt_len, device=device, dtype=torch.int32
+            )
+        else:
+            cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
+
+        # CuteDSL kernels require metadata
+        chunk_indices = None
+        chunk_offsets = None
+        aiter_prefill_metadata = None
+        if self.gdn_prefill_backend == "cutedsl":
+            from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
+                prepare_metadata_cutedsl,
+            )
+
+            chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, T)
+        elif self.gdn_prefill_backend == "aiter_flydsl":
+            aiter_prefill_metadata = rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
+                [T],
+                cu_seqlens=cu_seqlens,
+            )
+
+        try:
+            self.chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=state,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                use_qk_l2norm_in_kernel=False,
+                aiter_prefill_metadata=aiter_prefill_metadata,
+            )
+            if self.gdn_prefill_backend == "flashinfer":
+                self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
+            if pla_sized:
+                pla_sized_warmup_done[0] = True
+        except Exception:
+            logger.warning(
+                "GDN prefill kernel warmup (T=%d) failed for "
+                "layer %s. First inference may OOM due to "
+                "autotuner.",
+                T,
+                self.prefix,
+                exc_info=True,
+            )
+        else:
+            if pla_sized:
+                logger.info(
+                    "GDN PLA sized prefill warmup completed for layer %s "
+                    "(seqs=%d, prompt_len=%d, T=%d); the profiled peak now "
+                    "covers the PLA full-batch prefill buffers.",
+                    self.prefix,
+                    warmup_seqs,
+                    prompt_len,
+                    T,
+                )
+            logger.debug(
+                "GDN prefill kernel warmup (T=%d) completed for layer %s",
+                T,
+                self.prefix,
+            )
+        finally:
+            del (
+                dummy_mixed_qkv,
+                q,
+                k,
+                v,
+                dummy_a,
+                dummy_b,
+                g,
+                beta,
+                state,
+                cu_seqlens,
+                chunk_indices,
+                chunk_offsets,
+                aiter_prefill_metadata,
+            )
+
+        torch.accelerator.empty_cache()
+
+    return _warmup_prefill_kernels
+
+
+_warmup_prefill_kernels = _build_warmup_prefill_kernels([False])
+
+_warmup_prefill_kernels = patch(
+    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+    "QwenGatedDeltaNetAttention._warmup_prefill_kernels",
+    allow_missing=True,
+    **_META,
+)(
+    bind_body(
+        _warmup_prefill_kernels,
         import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
     )
 )
