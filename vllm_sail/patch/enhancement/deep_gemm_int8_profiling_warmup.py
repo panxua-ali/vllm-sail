@@ -28,9 +28,6 @@ from vllm_sail.patch.utils import patch
 _TARGET_MODULE = "vllm.v1.worker.gpu.model_runner"
 _TARGET = f"{_TARGET_MODULE}.GPUModelRunner.profile_run"
 
-#: Plugin load, used as the start of this process' startup timing log.
-_PLUGIN_IMPORT_MONOTONIC = time.monotonic()
-
 
 def _budget_grouped_int8_warmup(runner) -> None:
     """Warm the int8 grouped DeepGEMM variant up inside the profiling window."""
@@ -85,11 +82,6 @@ def _budget_grouped_int8_warmup(runner) -> None:
         time.monotonic() - started,
         max_tokens,
     )
-    logger.info(
-        "vllm-sail: int8 grouped DeepGEMM profiling warmup done; total "
-        "startup elapsed %.1f s since vllm-sail plugin load",
-        time.monotonic() - _PLUGIN_IMPORT_MONOTONIC,
-    )
 
 
 def install() -> None:
@@ -104,6 +96,9 @@ def install() -> None:
     @functools.wraps(original)
     def profile_run(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
+        # A failure deliberately propagates: this peak never entered the
+        # profiling budget, and retrying after the KV cache is allocated would
+        # bring the unaccounted peak back.
         _budget_grouped_int8_warmup(self)
         return result
 

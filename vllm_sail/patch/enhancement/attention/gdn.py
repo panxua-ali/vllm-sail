@@ -18,6 +18,19 @@ _META = dict(
     remove_when="GDN exposes platform backend registration for PLA prefill and recurrent kernels.",
 )
 
+_WARMUP_META = dict(
+    reason=(
+        "The PLA prefill backend allocates its full-batch staging buffers on the "
+        "first forward, after the profile run already sized the KV cache, so the "
+        "default T=64 single-sequence warmup never measures that peak."
+    ),
+    affected_versions=">=0.34.0,<0.35.0",
+    remove_when=(
+        "The PLA prefill backend sizes its buffers from the KV budget or upstream "
+        "profiles a full decode batch."
+    ),
+)
+
 
 def fused_recurrent_gated_delta_rule_packed_decode(
     mixed_qkv: torch.Tensor,
@@ -764,6 +777,38 @@ _log_gdn_backend_decision = patch(
 
 
 # PPU MODIFICATION: begin
+def _can_reuse_final_state_storage(
+    state: torch.Tensor | None,
+    final_state_t: torch.Tensor,
+    initial_state: torch.Tensor | None,
+) -> bool:
+    """Whether ``final_state_t`` may be copied into ``state``'s storage.
+
+    Every guard has to hold on the steady-state replay: the kernel has
+    returned, so ``state`` is ours to write into only when it does not alias
+    the caller's ``initial_state`` or the kernel output; the layouts must
+    match; and graph capture must see a fresh allocation. PLA is selected only
+    for ``head_k_dim == head_v_dim == 128``, so equal numel means equal shape.
+    """
+    if state is None or state.dtype != final_state_t.dtype:
+        return False
+    if not state.is_contiguous() or state.numel() != final_state_t.numel():
+        return False
+    state_ptr = state.untyped_storage().data_ptr()
+    if state_ptr == final_state_t.untyped_storage().data_ptr():
+        return False
+    if (
+        initial_state is not None
+        and state_ptr == initial_state.untyped_storage().data_ptr()
+    ):
+        return False
+    return not torch.cuda.is_current_stream_capturing()
+
+
+# PPU MODIFICATION: end
+
+
+# PPU MODIFICATION: begin
 def forward_pla(
     self,
     q: torch.Tensor,
@@ -821,25 +866,15 @@ def forward_pla(
         # vLLM 0.34 scatter_states asserts src[0].is_contiguous(); the layout
         # transpose back to [N, H, DV, DK] must be materialized, not a view.
         final_state_t = final_state.transpose(-1, -2)
-        state_ptr = (
-            state.untyped_storage().data_ptr() if state is not None else None
-        )
-        if (
-            state is not None
-            and state.dtype == final_state_t.dtype
-            and state.is_contiguous()
-            and state.numel() == final_state_t.numel()
-            and state_ptr != final_state.untyped_storage().data_ptr()
-            and (
-                initial_state is None
-                or state_ptr != initial_state.untyped_storage().data_ptr()
-            )
-            and not torch.cuda.is_current_stream_capturing()
-        ):
+        # PPU MODIFICATION: begin
+        # Reuse the transposed staging buffer instead of allocating a fresh
+        # full-batch tensor on every decode step; only the copy writes.
+        if _can_reuse_final_state_storage(state, final_state_t, initial_state):
             final_state = state.view(final_state_t.shape)
             final_state.copy_(final_state_t)
         else:
             final_state = final_state_t.contiguous()
+        # PPU MODIFICATION: end
     if core_attn_out is not None:
         o_flat = o.reshape(-1)
         co_flat = core_attn_out.reshape(-1)
@@ -863,9 +898,7 @@ forward_pla = patch(
 
 
 def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
-    def _warmup_prefill_kernels(
-        self, qkv_or_qkvz: torch.Tensor, v_dim: int
-    ) -> None:
+    def _warmup_prefill_kernels(self, qkv_or_qkvz: torch.Tensor, v_dim: int) -> None:
         """Warm up GDN prefill kernels during V1 profiling.
 
         During V1 profile runs, ``_forward_core`` returns early because
@@ -903,23 +936,43 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
         num_v_heads = self.num_v_heads // self.tp_size
         _, state_dtype = self.get_state_dtype()
 
-        prompt_len = 2
+        # PPU MODIFICATION: begin
+        # T = FLA_CHUNK_SIZE (64) is sufficient only for the non-PLA backends,
+        # whose kernels are keyed by BT = chunk_size. The PLA prefill allocates
+        # its full-batch staging buffers on the first forward, so profiling has
+        # to run the shape serving will use. One prompt spans decode_query_len
+        # + 1 tokens so the batch cannot be classified as uniform decode
+        # (model_runner.py:446-454), and the request count fills the scheduler
+        # token budget with room for speculative draft slots, mirroring
+        # `_cap_num_warmup_reqs` (vllm/v1/worker/gpu/warmup.py) and the
+        # uniform-decode cap `num_tokens // decode_query_len`
+        # (model_runner.py:911-914).
+        decode_query_len = self.vllm_config.uniform_decode_query_len
+        prompt_len = decode_query_len + 1
         pla_sized = (
             self.gdn_prefill_backend == "pla" and not pla_sized_warmup_done[0]
         )
         if pla_sized:
             scheduler = self.vllm_config.scheduler_config
+            spec_config = self.vllm_config.speculative_config
+            num_draft_slots = (
+                spec_config.max_num_new_slots_for_drafting
+                if spec_config is not None
+                else 0
+            )
             warmup_seqs = max(
                 1,
                 min(
                     scheduler.max_num_seqs,
-                    scheduler.max_num_batched_tokens // prompt_len,
+                    scheduler.max_num_batched_tokens
+                    // (max(prompt_len, decode_query_len) + num_draft_slots),
                 ),
             )
             T = warmup_seqs * prompt_len
         else:
             warmup_seqs = 1
             T = FLA_CHUNK_SIZE
+        # PPU MODIFICATION: end
 
         # All kernels use BT = chunk_size, so a single pass with T = chunk_size
         # is sufficient to populate every autotuner cache. Mirror the real
@@ -947,6 +1000,7 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
         v = v.unsqueeze(0)
         g = g.unsqueeze(0)
         beta = beta.unsqueeze(0)
+        # PPU MODIFICATION: begin
         state = torch.zeros(
             warmup_seqs,
             num_v_heads,
@@ -955,12 +1009,15 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
             device=device,
             dtype=state_dtype,
         )
+        # PPU MODIFICATION: end
+        cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
+        # PPU MODIFICATION: begin
         if pla_sized:
+            # One segment per warmup prompt so every request sees prompt_len.
             cu_seqlens = torch.arange(
                 0, T + 1, prompt_len, device=device, dtype=torch.int32
             )
-        else:
-            cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
+        # PPU MODIFICATION: end
 
         # CuteDSL kernels require metadata
         chunk_indices = None
@@ -995,9 +1052,19 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
             )
             if self.gdn_prefill_backend == "flashinfer":
                 self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
+            # PPU MODIFICATION: begin
             if pla_sized:
                 pla_sized_warmup_done[0] = True
+            # PPU MODIFICATION: end
         except Exception:
+            # PPU MODIFICATION: begin
+            if pla_sized:
+                # The sized PLA peak has to enter the profiled budget;
+                # swallowing the failure would hand the same OOM to the first
+                # inference, after the KV cache is already allocated. The gate
+                # stays unset for the next process.
+                raise
+            # PPU MODIFICATION: end
             logger.warning(
                 "GDN prefill kernel warmup (T=%d) failed for "
                 "layer %s. First inference may OOM due to "
@@ -1007,6 +1074,7 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
                 exc_info=True,
             )
         else:
+            # PPU MODIFICATION: begin
             if pla_sized:
                 logger.info(
                     "GDN PLA sized prefill warmup completed for layer %s "
@@ -1017,6 +1085,7 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
                     prompt_len,
                     T,
                 )
+            # PPU MODIFICATION: end
             logger.debug(
                 "GDN prefill kernel warmup (T=%d) completed for layer %s",
                 T,
@@ -1050,7 +1119,7 @@ _warmup_prefill_kernels = patch(
     "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
     "QwenGatedDeltaNetAttention._warmup_prefill_kernels",
     allow_missing=True,
-    **_META,
+    **_WARMUP_META,
 )(
     bind_body(
         _warmup_prefill_kernels,

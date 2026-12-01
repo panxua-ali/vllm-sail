@@ -119,6 +119,7 @@
   "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn.QwenGatedDeltaNetAttention.__init__": "e8a8cb224d3164892a9cbfa8421b5a684d73680c19dafe2585015b1bb56a6485",
   "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn.QwenGatedDeltaNetAttention._can_use_fused_gdn_mtp_decode": "5c8ae2a95779d08f3c5b3bc317e299fc47dffd6dd9654329ebdeb20912628a1d",
   "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn.QwenGatedDeltaNetAttention._fused_gdn_decode_unsupported_reason": "dac291ab005cde201adee4c14959970350d124fa4bcfeda13c9e8cc93119302b",
+  "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn.QwenGatedDeltaNetAttention._warmup_prefill_kernels": "03c4c03b226ccbcf4ad475765e26302d6cae41008b970d8ab477c527c44e434a",
   "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn._log_gdn_backend_decision": "da4f3c14af24972f9928294b77574eae61e915b47d20367a47d942491ebab4a7",
   "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn._pla_prefill_supported": "additive",
   "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn._resolve_gdn_prefill_backend": "264bb345a00397aa71c4f1a18617dfa0dfd4367a7c3ac334f0b6388a7f773bc2",
@@ -360,5 +361,6 @@
   "vllm.v1.kv_cache_interface.MLAAttentionSpec.__init__": "additive",
   "vllm.v1.kv_cache_interface.MLAAttentionSpec.merge": "aaa1d3ccd845e68e64e9541604e9804a1a6dd0e5dd901c671ff99edf9bec6763",
   "vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager.capture": "7412b0706451aba867a5adf38eff2709b9d0c78ac5b7324fc22f4285fb5d2b0e",
+  "vllm.v1.worker.gpu.model_runner.GPUModelRunner.profile_run": "56884f5f9d0f36d51e83a8ab4459cfd20abcef728b57e9d351096254567a2a5b",
   "vllm.v1.worker.gpu_worker.Worker._scoped_allocator_max_split": "7bec4e41b49aad74a6d54c03b81f025c2e3316f303832661b6fe48847f76c3ff"
 }

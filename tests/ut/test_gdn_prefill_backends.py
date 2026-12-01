@@ -593,7 +593,11 @@ def _load_forward(torch_stub, monkeypatch, make_final_state):
         "vllm_sail.attention.pla_prefill",
         NS(get_sail_cuda_pla_prefill_fwd=lambda: fake_pla),
     )
-    return function(PATCH, "forward_pla", {"torch": torch_stub}), calls
+    namespace = {"torch": torch_stub}
+    namespace["_can_reuse_final_state_storage"] = function(
+        PATCH, "_can_reuse_final_state_storage", namespace
+    )
+    return function(PATCH, "forward_pla", namespace), calls
 
 
 def _run_forward(body, rec, initial_state, capturing=False):
@@ -657,6 +661,59 @@ def test_forward_pla_falls_back_to_a_fresh_contiguous_copy(
     assert final_state.is_contiguous()
 
 
+def test_forward_pla_falls_back_when_the_output_dtype_differs(
+    rec, torch_stub, monkeypatch
+):
+    body, _calls = _load_forward(
+        torch_stub,
+        monkeypatch,
+        lambda r, _state: Tensor((8, 16, 128, 128), r, dtype="bfloat16"),
+    )
+    initial_state = Tensor((8, 16, 128, 128), rec)
+    _o, final_state = _run_forward(body, rec, initial_state)
+
+    assert rec.copies == []
+    # Staging materialization plus the fallback copy, as without reuse.
+    assert len(rec.contiguous) == 2
+    assert final_state.is_contiguous()
+
+
+def test_forward_pla_falls_back_when_the_output_numel_differs(
+    rec, torch_stub, monkeypatch
+):
+    body, _calls = _load_forward(
+        torch_stub,
+        monkeypatch,
+        lambda r, _state: Tensor((8, 16, 64, 128), r),
+    )
+    initial_state = Tensor((8, 16, 128, 128), rec)
+    _o, final_state = _run_forward(body, rec, initial_state)
+
+    assert rec.copies == []
+    assert len(rec.contiguous) == 2
+    assert final_state.is_contiguous()
+
+
+def test_state_reuse_requires_a_contiguous_state(rec, torch_stub):
+    reuse = function(
+        PATCH, "_can_reuse_final_state_storage", {"torch": torch_stub}
+    )
+    state = Tensor((8, 16, 128, 128), rec, contig=False)
+    final_state_t = Tensor((8, 16, 128, 128), rec)
+
+    assert reuse(state, final_state_t, None) is False
+
+
+def test_state_reuse_accepts_the_steady_state_layout(rec, torch_stub):
+    reuse = function(
+        PATCH, "_can_reuse_final_state_storage", {"torch": torch_stub}
+    )
+    state = Tensor((8, 16, 128, 128), rec)
+    initial_state = Tensor((8, 16, 128, 128), rec)
+    # The staging buffer is a fresh allocation, so it never aliases the input.
+    assert reuse(state, Tensor((8, 16, 128, 128), rec), initial_state) is True
+
+
 def _load_warmup(rec, torch_stub, prep_rows):
     def fake_prep(
         conv_output,
@@ -698,6 +755,8 @@ class Layer:
         backend="pla",
         max_num_seqs=1024,
         max_num_batched_tokens=8192,
+        uniform_decode_query_len=1,
+        num_draft_slots=None,
         fail=False,
     ):
         self.rec = rec
@@ -716,7 +775,13 @@ class Layer:
             scheduler_config=NS(
                 max_num_seqs=max_num_seqs,
                 max_num_batched_tokens=max_num_batched_tokens,
-            )
+            ),
+            uniform_decode_query_len=uniform_decode_query_len,
+            speculative_config=(
+                None
+                if num_draft_slots is None
+                else NS(max_num_new_slots_for_drafting=num_draft_slots)
+            ),
         )
         self.fail = fail
         self.warmup_calls = []
@@ -741,7 +806,8 @@ def test_first_pla_warmup_replays_the_steady_state_batch_shape(rec, torch_stub):
     warmup(layer, Tensor((2048, 96), rec), 0)
 
     call = layer.warmup_calls[-1]
-    # max_num_seqs=1024, max_num_batched_tokens=8192 -> 1024 sequences of 2.
+    # No speculation: prompt_len = uniform_decode_query_len + 1 = 2, so
+    # max_num_seqs=1024 over an 8192-token budget fills the whole batch.
     assert prep_rows == [2048]
     assert call["initial_state"].shape == (1024, 16, 128, 128)
     assert call["cu_seqlens"].values == list(range(0, 2049, 2))
@@ -755,10 +821,45 @@ def test_sized_warmup_honours_the_batched_token_cap(rec, torch_stub):
 
     warmup(layer, Tensor((1000, 96), rec), 0)
 
-    # min(1024, 1000 // 2) = 500 sequences -> T = 1000.
+    # min(1024, 1000 // max(2, 1)) = 500 sequences -> T = 1000.
     assert prep_rows == [1000]
     assert layer.warmup_calls[-1]["initial_state"].shape[0] == 500
     assert layer.warmup_calls[-1]["cu_seqlens"].numel() == 501
+
+
+def test_sized_warmup_derives_a_longer_prompt_and_reserves_draft_slots(
+    rec, torch_stub
+):
+    prep_rows = []
+    warmup = _load_warmup(rec, torch_stub, prep_rows)([False])
+    # One speculative token: uniform_decode_query_len = 2, prompt_len = 3.
+    # Two draft slots per request: 1000 // (max(3, 2) + 2) = 200 sequences.
+    layer = Layer(
+        rec,
+        max_num_batched_tokens=1000,
+        uniform_decode_query_len=2,
+        num_draft_slots=2,
+    )
+
+    warmup(layer, Tensor((600, 96), rec), 0)
+
+    assert prep_rows == [600]
+    call = layer.warmup_calls[-1]
+    assert call["initial_state"].shape[0] == 200
+    assert call["cu_seqlens"].values == list(range(0, 601, 3))
+
+
+def test_sized_warmup_caps_at_max_num_seqs(rec, torch_stub):
+    prep_rows = []
+    warmup = _load_warmup(rec, torch_stub, prep_rows)([False])
+    # 8192 // max(3, 2) = 2730 would exceed the 64 request slots.
+    layer = Layer(rec, max_num_seqs=64, uniform_decode_query_len=2)
+
+    warmup(layer, Tensor((192, 96), rec), 0)
+
+    assert prep_rows == [192]
+    assert layer.warmup_calls[-1]["initial_state"].shape[0] == 64
+    assert layer.warmup_calls[-1]["cu_seqlens"].numel() == 65
 
 
 def test_the_sized_warmup_runs_only_once_and_then_subsequent_layers_use_t64(
@@ -776,21 +877,38 @@ def test_the_sized_warmup_runs_only_once_and_then_subsequent_layers_use_t64(
     assert "seqs=1024, prompt_len=2, T=2048" in infos[0]
 
 
-def test_a_failed_sized_warmup_leaves_the_gate_open_for_the_next_layer(rec, torch_stub):
+def test_a_failed_pla_sized_warmup_propagates_and_leaves_the_gate_open(
+    rec, torch_stub
+):
     prep_rows = []
     gate = [False]
     warmup = _load_warmup(rec, torch_stub, prep_rows)(gate)
 
-    warmup(Layer(rec, fail=True), Tensor((2048, 96), rec), 0)
+    # The sized PLA peak did not enter the profiled budget, so startup must
+    # stop instead of resurfacing the OOM at first inference.
+    with pytest.raises(RuntimeError, match="simulated warmup failure"):
+        warmup(Layer(rec, fail=True), Tensor((2048, 96), rec), 0)
     assert gate == [False]
-    assert [level for level, _text in rec.log] == ["warning"]
-    assert not any(level == "info" for level, _text in rec.log)
+    assert rec.log == []
 
+    # A later process starts from an unset gate and warms up normally.
     retry = Layer(rec)
     warmup(retry, Tensor((2048, 96), rec), 0)
     assert gate == [True]
     assert prep_rows == [2048, 2048]
     assert retry.warmup_calls[-1]["initial_state"].shape[0] == 1024
+
+
+def test_a_failed_non_pla_warmup_warns_and_continues(rec, torch_stub):
+    prep_rows = []
+    gate = [False]
+    warmup = _load_warmup(rec, torch_stub, prep_rows)(gate)
+
+    warmup(Layer(rec, backend="triton", fail=True), Tensor((64, 96), rec), 0)
+
+    assert gate == [False]
+    assert [level for level, _text in rec.log] == ["warning"]
+    assert "autotuner" in rec.log[0][1]
 
 
 @pytest.mark.parametrize("backend", ["triton", "flashinfer"])
