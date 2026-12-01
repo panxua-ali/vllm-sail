@@ -8,6 +8,7 @@ def install() -> None:
         deepseek_v41_replay_padding,
         dp_idle_mtp_dummy_batch,
         glm5_next_int8_mla_dequant,
+        moe_short_padding_mask,
         numa_bind_default,
         pynccl_uint16_gather,
         qwen4_exp_hc_pad,
@@ -18,6 +19,7 @@ def install() -> None:
     dp_idle_mtp_dummy_batch.install()
     deepseek_v41_replay_padding.install()
     glm5_next_int8_mla_dequant.install()
+    moe_short_padding_mask.install()
     numa_bind_default.install()
     pynccl_uint16_gather.install()
     qwen4_exp_hc_pad.install()
