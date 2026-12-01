@@ -777,38 +777,6 @@ _log_gdn_backend_decision = patch(
 
 
 # PPU MODIFICATION: begin
-def _can_reuse_final_state_storage(
-    state: torch.Tensor | None,
-    final_state_t: torch.Tensor,
-    initial_state: torch.Tensor | None,
-) -> bool:
-    """Whether ``final_state_t`` may be copied into ``state``'s storage.
-
-    Every guard has to hold on the steady-state replay: the kernel has
-    returned, so ``state`` is ours to write into only when it does not alias
-    the caller's ``initial_state`` or the kernel output; the layouts must
-    match; and graph capture must see a fresh allocation. PLA is selected only
-    for ``head_k_dim == head_v_dim == 128``, so equal numel means equal shape.
-    """
-    if state is None or state.dtype != final_state_t.dtype:
-        return False
-    if not state.is_contiguous() or state.numel() != final_state_t.numel():
-        return False
-    state_ptr = state.untyped_storage().data_ptr()
-    if state_ptr == final_state_t.untyped_storage().data_ptr():
-        return False
-    if (
-        initial_state is not None
-        and state_ptr == initial_state.untyped_storage().data_ptr()
-    ):
-        return False
-    return not torch.cuda.is_current_stream_capturing()
-
-
-# PPU MODIFICATION: end
-
-
-# PPU MODIFICATION: begin
 def forward_pla(
     self,
     q: torch.Tensor,
@@ -869,7 +837,29 @@ def forward_pla(
         # PPU MODIFICATION: begin
         # Reuse the transposed staging buffer instead of allocating a fresh
         # full-batch tensor on every decode step; only the copy writes.
-        if _can_reuse_final_state_storage(state, final_state_t, initial_state):
+        # Every guard has to hold on the steady-state replay: the kernel has
+        # returned, so ``state`` is ours to write into only when it does not
+        # alias the caller's ``initial_state`` or the kernel output; the
+        # layouts must match; and graph capture must see a fresh allocation.
+        # PLA is selected only for ``head_k_dim == head_v_dim == 128``, so
+        # equal numel means equal shape.
+        # Stay inline: ``bind_body`` rebinds this body's ``__globals__`` to the
+        # upstream module, where patch-module helpers are not visible.
+        state_ptr = (
+            state.untyped_storage().data_ptr() if state is not None else None
+        )
+        if (
+            state is not None
+            and state.dtype == final_state_t.dtype
+            and state.is_contiguous()
+            and state.numel() == final_state_t.numel()
+            and state_ptr != final_state.untyped_storage().data_ptr()
+            and (
+                initial_state is None
+                or state_ptr != initial_state.untyped_storage().data_ptr()
+            )
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             final_state = state.view(final_state_t.shape)
             final_state.copy_(final_state_t)
         else:

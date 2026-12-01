@@ -7,6 +7,8 @@ layer, and the staging-buffer reuse in ``forward_pla``'s final-state copy.
 """
 
 import ast
+import builtins
+import dis
 import inspect
 import itertools
 import sys
@@ -593,11 +595,7 @@ def _load_forward(torch_stub, monkeypatch, make_final_state):
         "vllm_sail.attention.pla_prefill",
         NS(get_sail_cuda_pla_prefill_fwd=lambda: fake_pla),
     )
-    namespace = {"torch": torch_stub}
-    namespace["_can_reuse_final_state_storage"] = function(
-        PATCH, "_can_reuse_final_state_storage", namespace
-    )
-    return function(PATCH, "forward_pla", namespace), calls
+    return function(PATCH, "forward_pla", {"torch": torch_stub}), calls
 
 
 def _run_forward(body, rec, initial_state, capturing=False):
@@ -694,24 +692,58 @@ def test_forward_pla_falls_back_when_the_output_numel_differs(
     assert final_state.is_contiguous()
 
 
-def test_state_reuse_requires_a_contiguous_state(rec, torch_stub):
-    reuse = function(
-        PATCH, "_can_reuse_final_state_storage", {"torch": torch_stub}
+def _unresolved_globals(fn):
+    """Global names the bound code loads that its ``__globals__`` lacks."""
+
+    names = {
+        instr.argval
+        for instr in dis.get_instructions(fn)
+        if instr.opname in {"LOAD_GLOBAL", "LOAD_NAME"}
+    }
+    namespace = fn.__globals__
+    return {
+        name
+        for name in names
+        if name not in namespace and not hasattr(builtins, name)
+    }
+
+
+def test_bound_forward_pla_resolves_every_global_from_the_upstream_module(
+    torch_stub, monkeypatch
+):
+    """``bind_body`` swaps ``__globals__`` for the upstream module dict.
+
+    A helper left at patch-module level is invisible after binding and turns
+    the first PLA forward into a NameError, so the body must stay self
+    contained and only load names the upstream module provides.
+    """
+
+    from vllm_sail.patch.bodies import bind_body
+
+    body, _calls = _load_forward(
+        torch_stub, monkeypatch, lambda r, _state: Tensor((8, 16, 128, 128), r)
     )
-    state = Tensor((8, 16, 128, 128), rec, contig=False)
-    final_state_t = Tensor((8, 16, 128, 128), rec)
-
-    assert reuse(state, final_state_t, None) is False
-
-
-def test_state_reuse_accepts_the_steady_state_layout(rec, torch_stub):
-    reuse = function(
-        PATCH, "_can_reuse_final_state_storage", {"torch": torch_stub}
+    upstream = ModuleType(
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
     )
-    state = Tensor((8, 16, 128, 128), rec)
-    initial_state = Tensor((8, 16, 128, 128), rec)
-    # The staging buffer is a fresh allocation, so it never aliases the input.
-    assert reuse(state, Tensor((8, 16, 128, 128), rec), initial_state) is True
+    upstream.torch = torch_stub
+
+    bound = bind_body(body, upstream)
+
+    assert bound.__globals__ is upstream.__dict__
+    assert _unresolved_globals(bound) == set()
+
+
+def test_the_installed_patch_binds_forward_pla_to_the_real_upstream_module():
+    upstream = pytest.importorskip(
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
+    )
+    gdn_module = pytest.importorskip("vllm_sail.patch.enhancement.attention.gdn")
+
+    bound = getattr(gdn_module, "forward_pla", None)
+    assert bound is not None, "the PLA body must stay importable for binding"
+    assert bound.__globals__ is upstream.__dict__
+    assert _unresolved_globals(bound) == set()
 
 
 def _load_warmup(rec, torch_stub, prep_rows):
