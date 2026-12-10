@@ -16,6 +16,7 @@
 /tests/ppu/recipes/Qwen/Qwen3.8-2.4T-A95B.yaml           @molu-ws @kaiw-95
 /tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml                 @molu-ws @kaiw-95
 /tests/ppu/recipes/Qwen/Qwen3.5-397B-A17B.yaml           @molu-ws @kaiw-95 @panxua-ali
+/tests/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml               @molu-ws @kaiw-95 @panxua-ali
 /tests/ppu/recipes/zai-org/GLM-5.3-Flash.yaml            @linkewy @molu-ws
 /tests/ppu/recipes/zai-org/GLM-5.3.yaml                  @linkewy @xujiantaoxjt-cyber
 /tests/ppu/recipes/MiniMaxAI/MiniMax-M3.1-Flash.yaml     @coldpudding-ali @molu-ws
