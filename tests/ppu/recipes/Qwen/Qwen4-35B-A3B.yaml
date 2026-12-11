@@ -59,6 +59,23 @@ variants:
     served_name: qwen4-35b-a3b-fp8
     extra_args: []
     extra_env: {}
+  bf16_810e:
+    precision: bf16
+    hardware: zhenwu_810e
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 2
+    assets:
+      model: qwen4-35b-a3b-810e-bf16
+      tokenizer: qwen4-35b-a3b-810e-bf16
+    hf_model_id: Qwen/Qwen4-35B-A3B
+    golden_model_key: qwen4_35b_a3b_bf16_tp2
+    served_name: qwen4-35b-a3b-810e-bf16
+    extra_args:
+      - --tensor-parallel-size
+      - "2"
+    extra_env: {}
 presets:
   prefill:
     select:
@@ -92,3 +109,25 @@ notes: >-
   --chat-template pointing at a tokenizer-compat template.
   --gpu-memory-utilization is intentionally absent because the verified run used
   the vLLM default. Speculative decoding is MTP with num_speculative_tokens 3.
+  The bf16_810e variant registers the BF16 base checkpoint on Zhenwu 810E at
+  TP2 over two cards of one node. TP2 is a hard requirement rather than a
+  tuning choice: the BF16 checkpoint total_size is 113646523896 bytes
+  (105.84 GiB), which exceeds the 96 GiB (98304 MiB) of a single Zhenwu 810E
+  card, so TP1 cannot load. Neither preset in this file is hardware-scoped, so
+  both expand for this variant as well and keep MTP enabled for decode and
+  disabled for prefill, which is what the measured run used. That run exported
+  no 810E-specific variable, so extra_env stays empty. Measured on 2026-12-11
+  with vLLM 0.34.1.dev0 on two Zhenwu 810E cards for case Decode-4k (input
+  4096 / output 1500): under the client-side SLA of Mean TPOT below 30 ms the
+  largest usable concurrency is 64 at 1797.49 tok/s aggregate (898.7 tok/s per
+  card) and Mean TPOT 27.32 ms, and concurrency 96 crosses the line at
+  38.18 ms. Per-position MTP acceptance in the same run was 83.94 / 47.51 /
+  27.47 percent. Prefill was brought up at TP2 and accepted a real chat request
+  but was not benchmarked, because case Prefill-Only has no SLA to sweep, so no
+  prefill metric is registered here. The measured run used a local copy of the
+  BF16 checkpoint whose config.json architecture labels were rewritten from
+  qwen4_moe to qwen4_exp for the transformers 5.19.0 rename; the safetensors are
+  byte-identical to the source checkpoint and that relabel is needed by every
+  Qwen4-35B-A3B checkpoint, not only by BF16. This variant is therefore
+  catalog-only and must stay out of fast_sanity until the BF16 checkpoint is
+  available in the runner offline HF cache.
