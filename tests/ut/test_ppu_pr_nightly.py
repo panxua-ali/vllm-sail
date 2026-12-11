@@ -320,6 +320,38 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     )
 
 
+def test_pr_nightly_resolves_nas_mounts_before_staging_candidate_code():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
+    )
+    steps = workflow["jobs"]["sanity"]["steps"]
+    by_id = {step.get("id"): step for step in steps}
+    verify, image, probe, mounts, recipe = (
+        by_id[key]
+        for key in (
+            "verify-trusted",
+            "runtime-image",
+            "mount-probe",
+            "mounts",
+            "recipe",
+        )
+    )
+    source = next(step for step in steps if step["name"] == "Check out vLLM SAIL")
+    assert steps.index(verify) < steps.index(image) < steps.index(probe)
+    assert steps.index(probe) < steps.index(mounts) < steps.index(source)
+    assert probe["if"] == "inputs.selected_matrix != ''"
+    assert probe["with"]["default_nas_mounts"] == "none"
+    assert probe["with"]["host_volumes"] == "/nas_aisw/datasets:/nas_aisw/datasets:ro"
+    assert probe["with"]["log_dir"] == mounts["env"]["MOUNT_LOG_DIR"]
+    assert probe["with"]["log_dir"] == "${{ steps.runtime.outputs.mount_log_dir }}"
+    assert recipe["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+    for step_id in ("collect", "retain"):
+        assert by_id[step_id]["env"]["LOG_DIR"] == recipe["with"]["log_dir"]
+    assert recipe["with"]["default_nas_mounts"] == "none"
+    assert recipe["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
+    assert probe["with"]["image"] == recipe["with"]["image"]
+
+
 def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
     recipe = yaml.safe_load(
         (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
@@ -329,9 +361,9 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
         step for step in steps if step.get("uses", "").startswith("actions/checkout@")
     ]
     assert len(checkouts) == 2
-    assert checkouts[1]["with"]["ref"] == "${{ github.sha }}"
-    assert checkouts[1]["with"]["sparse-checkout"] == "scripts/ci"
-    assert checkouts[1]["with"]["persist-credentials"] is False
+    assert checkouts[0]["with"]["ref"] == "${{ github.sha }}"
+    assert checkouts[0]["with"]["sparse-checkout"] == "scripts/ci"
+    assert checkouts[0]["with"]["persist-credentials"] is False
 
     runtime_step = next(step for step in steps if step.get("id") == "recipe")
     retain_step = next(step for step in steps if step.get("id") == "retain")

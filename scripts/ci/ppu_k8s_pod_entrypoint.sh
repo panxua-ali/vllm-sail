@@ -3,25 +3,31 @@
 # Container entrypoint executed inside K8s PPU worker pods via cluster-run.
 set -Eeuo pipefail
 
-mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity|model-test|ppu-probe-bisect}
+mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity|model-test|ppu-probe-bisect|recipe-mount-probe|recipe-mounts}
 dataset_root=/nas_aisw/datasets
 dg_cache_root=/nas_aisw/vllmci_dgcache
-if [[ "$mode" == recipe-mounts ]]; then
-    volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
-    if [[ "${PR_CANDIDATE:-false}" == true ]]; then
-        # PR source is untrusted. Reproduce the legacy mount scope or stop
-        # before scheduling; never fall back to the complete dataset root.
-        hf_home="${dataset_root}/hf_cache"
-        gsm="${dataset_root}/datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
+if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts ]]; then
+    hf_home="${dataset_root}/hf_cache"
+    gsm="${dataset_root}/datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
+    valid_checkpoint_path() {
+        [[ "$1" == "$dataset_root/checkpoints/"* && "$1" =~ ^/[a-zA-Z0-9_./-]+$ &&
+            "$1" != */ && "$1" != *//* && "$1/" != *'/../'* && "$1/" != *'/./'* ]]
+    }
+
+    # Only the trusted probe has the full read-only dataset mount. It emits
+    # the extra checkpoint path, if needed, into the private worker log.
+    if [[ "$mode" == recipe-mount-probe ]]; then
+        [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ ]] || exit 2
         [[ "$MODEL_ID" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$MODEL_ID" != *..* ]] || exit 2
         model_cache="$hf_home/hub/models--${MODEL_ID//\//--}"
         rev=''
         if [[ ! -d "$gsm" || ! -d "$hf_home" ]]; then
-            echo 'Cannot resolve scoped PR model mounts on the orchestration runner' >&2
+            echo 'HF cache or GSM8K directory is unavailable in the mount probe' >&2
             exit 2
         fi
         if { IFS= read -r rev < "$model_cache/refs/main" || [[ -n "$rev" ]]; } 2>/dev/null &&
-            [[ "$rev" =~ ^[0-9a-f]{40}$ ]] && snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
+            [[ "$rev" =~ ^([0-9a-f]{40}|local-ci-[0-9]{8})$ ]] &&
+            snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
             [[ -d "$snapshot" ]]; then
             :
         elif [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_810e && ! -e "$model_cache" && ! -L "$model_cache" ]]; then
@@ -62,16 +68,39 @@ except (KeyError, OSError, RuntimeError, TypeError, ValueError):
 print(path)
 PY
             ) || [[ "$snapshot" != "$dataset_root/checkpoints/"* ]]; then
-                echo 'Cannot resolve scoped 810E checkpoint mount on the orchestration runner' >&2
+                echo 'Cannot resolve scoped 810E checkpoint in the mount probe' >&2
                 exit 2
             fi
         else
-            echo 'Cannot resolve scoped PR model mounts on the orchestration runner' >&2
+            echo 'Cannot resolve HF cache snapshot in the mount probe' >&2
+            exit 2
+        fi
+        if [[ "$snapshot" == "$hf_home/"* ]]; then
+            snapshot=-
+        else
+            if ! valid_checkpoint_path "$snapshot"; then
+                echo 'Resolved snapshot is not a permitted checkpoint mount' >&2
+                exit 2
+            fi
+        fi
+        printf 'PPU_RECIPE_MOUNT %s %s\n' "$ART_NONCE" "$snapshot"
+        exit 0
+    fi
+
+    volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
+    if [[ "${PR_CANDIDATE:-false}" == true ]]; then
+        [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ &&
+            "${MOUNT_JOB_NAME:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 2
+        log_file="${MOUNT_LOG_DIR:?}/${MOUNT_JOB_NAME}/monitor.log"
+        prefix="[worker-0] PPU_RECIPE_MOUNT ${ART_NONCE} "
+        if [[ ! -f "$log_file" || -L "$log_file" ]] ||
+            ! snapshot=$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {sub(/\r$/, ""); print substr($0, length(prefix) + 1)}' "$log_file" | sort -u) ||
+            { [[ "$snapshot" != - ]] && ! valid_checkpoint_path "$snapshot"; }; then
+            echo 'Missing or invalid scoped PR model mounts from the probe' >&2
             exit 2
         fi
         volumes="${hf_home}:${hf_home}:ro,${gsm}:${gsm}:ro,${dg_cache_root}:${dg_cache_root}:rw"
-        if [[ "$snapshot" != "$hf_home/"* ]]; then
-            [[ "$snapshot" == "$dataset_root/checkpoints/"* && "$snapshot" =~ ^/[a-zA-Z0-9_./-]+$ ]] || exit 2
+        if [[ "$snapshot" != - ]]; then
             volumes+=",${snapshot}:${snapshot}:ro"
         fi
     fi

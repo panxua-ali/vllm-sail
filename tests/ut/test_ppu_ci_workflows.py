@@ -2447,6 +2447,18 @@ def test_accuracy_nightly_routes_selected_models(
     assert validated.read_text().splitlines()[0] == f"recipe_matrix={payload}"
 
 
+def test_pr_nightly_allows_time_for_the_mount_probe():
+    job = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
+    probe = next(step for step in job["steps"] if step.get("id") == "mount-probe")
+    scheduled_budget = expression(
+        job["timeout-minutes"], {"inputs.selected_matrix": ""}
+    )
+    pr_budget = expression(job["timeout-minutes"], {"inputs.selected_matrix": "matrix"})
+    assert scheduled_budget == 350
+    assert pr_budget >= scheduled_budget + probe["with"]["timeout_minutes"]
+    assert "execution_timeout_minutes" not in probe["with"]
+
+
 @pytest.mark.parametrize(
     ("event", "disabled", "selection", "expected"),
     [
@@ -4689,7 +4701,7 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
         ),
         ("_ppu-recipe-model-sanity.yaml", "sanity"): (
             "runtime",
-            ("source_rel", "trusted_rel"),
+            ("trusted_rel", "source_rel"),
         ),
         ("_ppu-upstream-reuse.yaml", "upstream-reuse"): (
             "runtime",
@@ -6370,7 +6382,10 @@ def test_nightly_image_repo_neutralization_and_skipped_worker_retention(tmp_path
     )
 
 
-def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
+@pytest.mark.parametrize("pr_candidate", ["true", "false"])
+def test_nightly_recipe_runtime_step_masks_all_private_directories(
+    tmp_path, pr_candidate
+):
     steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
     runtime = next(s for s in steps if s.get("id") == "runtime")
     ws = tmp_path / "workspace"
@@ -6387,6 +6402,7 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(gh_out),
             "GITHUB_RUN_ID": "91234",
+            "PR_CANDIDATE": pr_candidate,
             "GITHUB_RUN_ATTEMPT": "2",
             "BUILD_RUN_ID": "91234",
             "PR_MODE": "false",
@@ -6419,6 +6435,16 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
     ):
         assert outputs[key] in masked, f"missing ::add-mask:: for {key}"
 
+    assert runtime["env"]["PR_CANDIDATE"] == "${{ inputs.selected_matrix != '' }}"
+    if pr_candidate == "true":
+        probe_logs = Path(outputs["mount_log_dir"])
+        recipe_logs = Path(outputs["log_dir"])
+        assert probe_logs != recipe_logs and probe_logs.parent == recipe_logs.parent
+        assert probe_logs.is_dir() and probe_logs.stat().st_mode & 0o777 == 0o700
+        assert str(probe_logs) in masked
+    else:
+        assert "mount_log_dir" not in outputs
+
     # The blocking file makes mkdir exit under bash -e. The mask must already
     # have been emitted before that failure, regardless of mkdir's diagnostic.
     blocked_ws = tmp_path / "blocked-workspace"
@@ -6435,6 +6461,7 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(gh_out_fail),
             "GITHUB_RUN_ID": "91234",
+            "PR_CANDIDATE": pr_candidate,
             "GITHUB_RUN_ATTEMPT": "2",
             "BUILD_RUN_ID": "91234",
             "PR_MODE": "false",
