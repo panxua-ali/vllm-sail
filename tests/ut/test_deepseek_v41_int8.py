@@ -914,6 +914,7 @@ def sparse_indexer(installed):
     )
     state.config.attention_config = attention
     state.platform.is_cuda = lambda: True
+    state.platform.is_rocm = lambda: False
     state.platform.fp8_dtype = lambda: "float8_e4m3fn"
     state.module("vllm_sail.utils.deep_gemm", is_deep_gemm_supported=lambda: True)
     warmups = []

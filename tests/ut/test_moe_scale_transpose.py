@@ -319,6 +319,7 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
                 "B12X_BACKENDS": (),
                 "Mxfp4MoeBackend": backend,
                 "_humming_input_schema": lambda key: key,
+                "_warn_on_humming_bf16_fallback": lambda layer, key: None,
             },
         )
         adapt = function(

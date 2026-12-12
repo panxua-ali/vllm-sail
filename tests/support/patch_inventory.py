@@ -355,6 +355,8 @@ def scan_patches(
 
 def registry_alias_hooks(providers: list[Hook] | None = None) -> list[Hook]:
     """Read the oracle alias declaration actually consumed by its installer."""
+    from vllm_sail.registry.moe_backends import _LEGACY_MXFP4_ALIASES
+
     path = ROOT / "vllm_sail/registry/moe_backends/__init__.py"
     tree = ast.parse(path.read_text())
     inventory = next(
@@ -373,7 +375,16 @@ def registry_alias_hooks(providers: list[Hook] | None = None) -> list[Hook]:
             provider = f"vllm.model_executor.layers.fused_moe.oracle.{backend}.{name}"
             body = next(hook.node for hook in providers if hook.target == provider)
             for consumer in consumers:
-                hooks.append(Hook(f"{consumer}.{name}", False, body, path, 0))
+                hooks.append(
+                    Hook(
+                        f"{consumer}.{name}",
+                        False,
+                        body,
+                        path,
+                        0,
+                        conditional_alias=(consumer, name) in _LEGACY_MXFP4_ALIASES,
+                    )
+                )
     return hooks
 
 

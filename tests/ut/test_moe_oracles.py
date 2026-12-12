@@ -78,6 +78,8 @@ def moe_source_boundary(modules, upstream_source_root):
             activation="silu",
             has_hash_routing=False,
             require_decomposed_backend=False,
+            require_partial_expert_execution=False,
+            require_routing_replay_capture=False,
             routing_method="topk",
             router_logits_dtype=None,
             hidden_dim=128,
@@ -552,6 +554,7 @@ def test_wna16_bound_maker_uses_shared_format_guard_before_expert_construction(
         ("int4_emulation_moe", "Int4EmulationTritonExperts"),
         ("rdna3_moe", "Rdna3WNA16Experts"),
         ("rdna3_int4_int8_moe", "Rdna3Int4Int8Experts"),
+        ("rocm_aiter_moe", "AiterInt4Experts"),
         ("xpu_moe", "XPUExpertsWNA16"),
         ("zentorch_moe", "ZentorchExpertsWNA16"),
     ):
@@ -649,6 +652,7 @@ def nvfp4_factory_boundary(moe_source_boundary):
     )
     allowed = frozenset(backend[element.attr] for element in elements)
     assert {item.name for item in allowed} == {
+        "EMULATION",
         "FLASHINFER_CUTEDSL",
         "FLASHINFER_TRTLLM",
     }

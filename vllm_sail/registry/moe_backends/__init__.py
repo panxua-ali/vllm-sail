@@ -13,6 +13,23 @@ _REMOVE_WHEN = (
     "capturing module-level aliases before plugin registration."
 )
 
+# Older vLLM versions imported these helpers before packed MXFP4 moved to
+# Mxfp4MoEMethod. Rebind them when those versions still expose them.
+_LEGACY_MXFP4_ALIASES = {
+    (
+        "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_mxfp4",
+        "convert_weight_to_mxfp4_moe_kernel_format",
+    ),
+    (
+        "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_mxfp4",
+        "make_mxfp4_moe_quant_config",
+    ),
+    (
+        "vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe",
+        "make_mxfp4_moe_quant_config",
+    ),
+}
+
 # Module-scope consumers captured before plugin registration at the pinned vLLM.
 _ORACLE_ALIAS_CONSUMERS = {
     "unquantized": {
@@ -148,6 +165,10 @@ def _rebind_loaded_oracle_aliases(backend_modules: dict[str, object]) -> None:
             for consumer_name in consumer_names:
                 consumer = sys.modules.get(consumer_name)
                 if consumer is None:
+                    continue
+                if (consumer_name, alias_name) in _LEGACY_MXFP4_ALIASES and not hasattr(
+                    consumer, alias_name
+                ):
                     continue
 
                 captured = getattr(consumer, alias_name)

@@ -7,15 +7,6 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
-    Fp8BlockScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearKernel,
-    FP8ScaledMMLinearLayerConfig,
-    Int8ScaledMMLinearKernel,
-    Int8ScaledMMLinearLayerConfig,
-)
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
@@ -47,6 +38,37 @@ from vllm_sail.utils.deep_gemm import (
 )
 
 logger = init_logger(__name__)
+
+# Adjacent vLLM releases still provide the pre-split dense kernel layout.
+try:
+    from vllm.model_executor.kernels.linear.fp8.base import (
+        Fp8LinearKernel,
+        Fp8LinearLayerConfig,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm.model_executor.kernels.linear.fp8":
+        raise
+    from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
+        Fp8BlockScaledMMLinearKernel as Fp8BlockLinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
+        FP8ScaledMMLinearKernel as Fp8LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
+        FP8ScaledMMLinearLayerConfig as Fp8LinearLayerConfig,
+    )
+    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
+        Int8ScaledMMLinearKernel as Int8LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
+        Int8ScaledMMLinearLayerConfig as Int8LinearLayerConfig,
+    )
+else:
+    from vllm.model_executor.kernels.linear.fp8.block_base import Fp8BlockLinearKernel
+    from vllm.model_executor.kernels.linear.int8.base import (
+        Int8LinearKernel,
+        Int8LinearLayerConfig,
+    )
 
 
 @cache
@@ -180,7 +202,7 @@ if current_platform.is_ppu():
     )
 
 
-class PPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
+class PPUInt8ScaledMMLinearKernel(Int8LinearKernel):
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -190,7 +212,7 @@ class PPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Int8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, c: Int8LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -393,7 +415,7 @@ class PPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
         return out.view(*original_shape[:-1], out.shape[-1])
 
 
-class PPUDeepGemmFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
+class PPUDeepGemmFP8ScaledMMLinearKernel(Fp8LinearKernel):
     """PPU DeepGEMM for FP8 tensor or channel weights and tensor or token inputs."""
 
     @classmethod
@@ -407,7 +429,7 @@ class PPUDeepGemmFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, config: FP8ScaledMMLinearLayerConfig):
+    def can_implement(cls, config: Fp8LinearLayerConfig):
         if config.out_dtype != torch.bfloat16:
             return False, "Supports only output dtype of bfloat16"
         if config.activation_quant_key not in (
@@ -463,7 +485,7 @@ class PPUDeepGemmFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         return output.view(*correct_output_shape)
 
 
-class PPUCutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
+class PPUCutlassFP8ScaledMMLinearKernel(Fp8LinearKernel):
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -473,7 +495,7 @@ class PPUCutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
     def apply_scaled_mm(
@@ -494,8 +516,8 @@ class PPUCutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         return output.view(*output_shape)
 
 
-class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
-    def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
+class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
+    def __init__(self, config: Fp8LinearLayerConfig) -> None:
         super().__init__(config)
         act_scale_descriptor = config.activation_quant_key.scale
         self.weight_group_shape = config.weight_quant_key.scale.group_shape
@@ -515,7 +537,7 @@ class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, config: FP8ScaledMMLinearLayerConfig):
+    def can_implement(cls, config: Fp8LinearLayerConfig):
         can_implement_base, reason = super().can_implement(config)
         if not can_implement_base:
             return can_implement_base, reason
@@ -547,8 +569,8 @@ class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         )
 
 
-class PPUDeepGemmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
-    def __init__(self, config: FP8ScaledMMLinearLayerConfig):
+class PPUDeepGemmFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
+    def __init__(self, config: Fp8LinearLayerConfig):
         super().__init__(config)
 
         act_scale_descriptor = config.activation_quant_key.scale

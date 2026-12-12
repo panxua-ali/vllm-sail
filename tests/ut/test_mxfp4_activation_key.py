@@ -310,11 +310,14 @@ def test_humming_converter_retains_checkpoint_key_unless_explicit_override(
         "_humming_input_schema",
     ):
         function(path, name, namespace)
+    warnings = []
+    namespace["_warn_on_humming_bf16_fallback"] = lambda *args: warnings.append(args)
     converter = function(path, "convert_weight_to_mxfp4_moe_kernel_format", namespace)
-    result = converter("humming", layer, *weights, activation_key=key)
+    result = converter("humming", layer, *weights, activation_quant_key=key)
     assert result == (*transformed, None, None)
     assert staged == [(layer, weights)] and order == ["stage", "convert"]
     assert key_calls == ([] if override else [key])
+    assert warnings == [(layer, key)]
     assert conversions == [
         (
             layer,

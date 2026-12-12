@@ -129,7 +129,16 @@ def test_optional_gate_consumer_inventory_matches_upstream(
                         assert alias.asname is None, "renamed alias needs rebinding"
                         discovered[alias.name].add(module)
             pending.extend(ast.iter_child_nodes(node))
-    assert discovered == {name: set(consumers) for name, consumers in inventory.items()}
+    expected = {name: set(consumers) for name, consumers in inventory.items()}
+    if patch_file == "import_gates.py":
+        kernels = source / "model_executor/kernels/linear"
+        layouts = {"scaled_mm", "fp8", "int8"}
+        for layout in layouts:
+            if not (kernels / layout / "humming.py").is_file():
+                expected["has_humming"].remove(
+                    f"vllm.model_executor.kernels.linear.{layout}.humming"
+                )
+    assert discovered == expected
 
 
 @pytest.mark.upstream_source
@@ -1282,9 +1291,10 @@ def test_deepep_factory_uses_bound_globals_and_quantized_protocol(
     load_patch("vllm_sail/patch/enhancement/deepep.py")
     assert consumer.maybe_make_prepare_finalize is provider.maybe_make_prepare_finalize
     moe = ns(
+        use_deepep_v2_kernels=False,
         moe_parallel_config=ns(
             use_all2all_kernels=False, use_passthrough_all2all=False, dp_size=1
-        )
+        ),
     )
     assert provider.maybe_make_prepare_finalize(moe, None) is None
     assert provider.maybe_make_prepare_finalize(
@@ -1760,6 +1770,8 @@ def lut_b_source_contract(modules, upstream_source_root):
         activation="silu",
         has_hash_routing=False,
         require_decomposed_backend=False,
+        require_partial_expert_execution=False,
+        require_routing_replay_capture=False,
         routing_method="topk",
         router_logits_dtype=None,
         is_lora_enabled=False,
@@ -2302,7 +2314,10 @@ def test_qwen_hc_real_admission_avoids_compute_stub_and_keeps_linear_fallback(
     family = function(
         source / "platforms/interface.py", "Platform.is_device_capability_family", {}
     )
-    platform = ns(get_device_capability=lambda **kw: ns(to_int=lambda: capability))
+    platform = ns(
+        get_device_capability=lambda **kw: ns(to_int=lambda: capability),
+        is_ppu=lambda: True,
+    )
     platform.is_device_capability_family = lambda value: family(platform, value)
     platform.is_device_capability = lambda value: capability == value
 
@@ -2328,7 +2343,24 @@ def test_qwen_hc_real_admission_avoids_compute_stub_and_keeps_linear_fallback(
     tcgen05 = function(path, "hc_up_gate_mix_tcgen05_supported", namespace)
     triton_supported = function(path, "hc_up_gate_mix_triton_supported", namespace)
     small_supported = function(path, "hc_up_gate_mix_small_m_supported", namespace)
+    patch_name = "hc_up_gate_mix_small_m_supported"
+    patch_module = "vllm_sail/patch/enhancement/models/qwen4_exp_cutedsl.py"
+    gated_small_supported = function(
+        patch_module,
+        patch_name,
+        {
+            "current_platform": platform,
+            "PATCH_MARKER": "original",
+            "_PROVIDER": "vllm.models.qwen4_exp.nvidia.ops.hc",
+            "_NAME": patch_name,
+        },
+    )
+    gated_small_supported.original = {
+        "vllm.models.qwen4_exp.nvidia.ops.hc." + patch_name: small_supported
+    }
     weight = ns(dtype="bf16", ndim=2, shape=(10240, 320))
+    assert small_supported(weight, 4)
+    assert not gated_small_supported(weight, 4)
     assert not tcgen05(weight, 4)
     platform.get_device_capability = lambda **kw: ns(to_int=lambda: 100)
     assert tcgen05(weight, 4)
@@ -2352,7 +2384,7 @@ def test_qwen_hc_real_admission_avoids_compute_stub_and_keeps_linear_fallback(
         return result
 
     owner = ns(
-        _use_hc_up_gate_mix_small_m=small_supported(weight, 4),
+        _use_hc_up_gate_mix_small_m=gated_small_supported(weight, 4),
         _use_hc_up_gate_mix_triton=triton_supported(weight, 4),
         _use_hc_up_gate_mix_tcgen05=tcgen05(weight, 4),
         input_mix_weight_up=Linear(),

@@ -187,14 +187,14 @@ def target_problems(root, hooks):
     calls = None
     consumers = None
     registry = ROOT / "vllm_sail/registry/moe_backends/__init__.py"
-    alias_bodies = {
-        hook.target: hook.node
+    registry_aliases = {
+        hook.target: hook
         for hook in hooks
         if hook.path == registry and isinstance(hook.node, FUNC_NODES)
     }
     for hook in hooks:
-        if hook.path == registry and hook.node is None:
-            hook = hook._replace(node=alias_bodies.get(hook.target))
+        if hook.path == registry:
+            hook = registry_aliases.get(hook.target, hook)
         resolved = resolve_symbol(root, hook.target)
         if not resolved.module_found:
             failures.append(f"{hook.target}: missing upstream module")

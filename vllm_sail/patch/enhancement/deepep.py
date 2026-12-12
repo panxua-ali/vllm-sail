@@ -33,6 +33,7 @@ def _maybe_make_prepare_finalize_body(
     use_monolithic: bool = False,
     all2all_manager: Any | None = None,
     input_dtype: torch.dtype | None = None,
+    expert_input_alignment: int = 1,
 ) -> FusedMoEPrepareAndFinalize | None:
     if moe.moe_parallel_config.use_passthrough_all2all:
         # The experts dispatch and combine themselves, in every EP topology.
@@ -161,6 +162,7 @@ def _maybe_make_prepare_finalize_body(
             use_fp8_dispatch=use_fp8_dispatch,
         )
         handle = all2all_manager.get_handle(all_to_all_args)
+        kernel_config = get_current_vllm_config().kernel_config
         prepare_finalize = DeepEPV2PrepareAndFinalize(
             buffer=handle,
             num_dispatchers=all2all_manager.world_size,
@@ -170,6 +172,9 @@ def _maybe_make_prepare_finalize_body(
             num_topk=moe.experts_per_token,
             use_fp8_dispatch=use_fp8_dispatch,
             sp_size=moe.moe_parallel_config.sp_size,
+            do_expand=kernel_config.deepep_v2_do_expand,
+            do_cpu_sync=kernel_config.deepep_v2_do_cpu_sync,
+            expert_alignment=expert_input_alignment,
         )
 
     elif moe.use_moonep_kernels:
@@ -421,7 +426,10 @@ _ppu_factory = bind_body(_maybe_make_prepare_finalize_body, _all2all)
 @patch(_MODULE, "maybe_make_prepare_finalize", **_META)
 def maybe_make_prepare_finalize(*args, **kwargs):
     if current_platform.is_ppu():
-        return _ppu_factory(*args, **kwargs)
+        moe = args[0] if args else kwargs["moe"]
+        # vLLM owns the DeepEP v2 layout, including the constructor ABI.
+        if not moe.use_deepep_v2_kernels:
+            return _ppu_factory(*args, **kwargs)
     return _upstream_factory(*args, **kwargs)
 
 
