@@ -102,6 +102,12 @@ Zhenwu 810E has **9 hard-gated policies** when counting each policy once, even i
 | [`step-5-preview-810e`](policy/models/step-5-preview-810e.yaml) | [`Step-5-Preview.yaml`](recipes/stepfun-ai/Step-5-Preview.yaml) | `zhenwu_810e` / 16 | variant `w8a8_int8`, `prefill` | `tool_calling`, `reasoning` | `sanity`, `eval-gsm8k` (full, ±0.02), `bench-micro` (`C=1,16`) | `--trust-remote-code --gpu-memory-utilization 0.9 --max-model-len 16384 --distributed-timeout-seconds 3600 --cpu-distributed-timeout-seconds 3600 --tensor-parallel-size 16 --enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5 --enable-prefix-caching`<br>env: `VLLM_ENGINE_READY_TIMEOUT_S=3600` |
 | [`step-5-preview`](policy/models/step-5-preview.yaml) | [`Step-5-Preview.yaml`](recipes/stepfun-ai/Step-5-Preview.yaml) | `zhenwu_m890` / 8 | `default` (none) | `tool_calling`, `reasoning` | `sanity`, `eval-gsm8k` (full, ±0.02), `bench-micro` (`C=1,16`) | `--trust-remote-code --tensor-parallel-size 8 --gpu-memory-utilization 0.9 --max-model-len 16384 --distributed-timeout-seconds 3600 --cpu-distributed-timeout-seconds 3600 --enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5 --enable-prefix-caching`<br>env: `VLLM_ENGINE_READY_TIMEOUT_S=3600` |
 
+## Lightweight performance presets (`light_perf`)
+
+| Policy | Preset | Hardware / Cards / Topology | Command |
+| --- | --- | --- | --- |
+| [`deepseek-v4.1-flash`](policy/models/deepseek-v4.1-flash.yaml) | [`prefill_light_perf`](recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml) | `zhenwu_m890` / 8 / `single_node` | `vllm bench forward --model T-HEAD/DeepSeek-V4.1-Flash-1017-MXFP4-FP8-Engram-MXFP8 --trust-remote-code --tensor-parallel-size 8 --block-size 128 --mm-encoder-tp-mode data --engram-config '{"cpu_offload":true}' --distributed-timeout-seconds 3600 --cpu-distributed-timeout-seconds 3600 --tokenizer-mode deepseek_v41 --gpu-memory-utilization 0.80 --max-model-len=102528 --max-num-batched-tokens=102528 --max-num-seqs=1 --no-enable-prefix-caching --load-format dummy --seed 0 --kv-len-jitter 0 --routing zipf --exclude-sampler --iters 20 --samples 5 --case prefill_4k=4096 --case prefill_16k=16384 --case prefill_64k=65536 --case prefill_100k=102400 --output-json prefill.json` |
+
 ## Registered Serving Presets (Benchmark & Disagg Catalog)
 
 Every compatible `variant x preset` expansion below is statically validated by

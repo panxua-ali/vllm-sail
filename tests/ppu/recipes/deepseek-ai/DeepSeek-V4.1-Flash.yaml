@@ -99,6 +99,47 @@ presets:
       features:
         spec_decoding: false
     args: []
+  prefill_light_perf:
+    hardware: zhenwu_m890
+    select:
+      features:
+        tool_calling: false
+        reasoning: false
+        spec_decoding: false
+    args:
+      - --tokenizer-mode
+      - deepseek_v41
+      # Leave room for 100K graph capture and FP32 output comparison.
+      - --gpu-memory-utilization
+      - "0.80"
+      - --max-model-len=102528
+      - --max-num-batched-tokens=102528
+      - --max-num-seqs=1
+    command:
+      - vllm
+      - bench
+      - forward
+      - --seed
+      - "0"
+      - --kv-len-jitter
+      - "0"
+      - --routing
+      - zipf
+      - --exclude-sampler
+      - --iters
+      - "20"
+      - --samples
+      - "5"
+      - --case
+      - prefill_4k=4096
+      - --case
+      - prefill_16k=16384
+      - --case
+      - prefill_64k=65536
+      - --case
+      - prefill_100k=102400
+      - --output-json
+      - prefill.json
   decode:
     remove_args:
       - --tensor-parallel-size

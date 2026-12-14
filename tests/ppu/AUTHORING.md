@@ -101,6 +101,18 @@ Only declare `prefill_long` or `eval_longctx` when the preset introduces actual
 long-context serving overrides distinct from the variant baseline and `prefill`
 slot—empty or no-op placeholder declarations are rejected by validation.
 
+For a single-node TP prefill benchmark, declare a `prefill_light_perf` preset.
+Use `select.features` and `args` for the engine configuration. Put the
+`vllm bench forward` command, sampling options and repeated `--case` arguments
+in `command`. Use `--output-json prefill.json` so CI can retain the rank results.
+Select the preset with `tiers.light_perf.preset` in the model policy. The baseline
+stores the median latency in microseconds for each case.
+When variants need different shapes, put the full benchmark `command` and its
+engine limits in the preset's matching `variant_overrides` entry. The selected
+command replaces the base command, including its case list. The runner checks
+the device count and board against the resolved policy before opening
+`tests/e2e/perf/baselines/<chip>/<policy-stem>-light-perf.json`.
+
 Use `multi_node` for non-PD layouts with two or more nodes, including TP × PP and
 DP without expert parallelism. Both `multi_node` and `multi_node_ep` require world
 size to equal `nodes × devices_per_node`, `--nnodes` to match `nodes`,

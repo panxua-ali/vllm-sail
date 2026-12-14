@@ -1406,17 +1406,22 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
 
 
 @pytest.mark.parametrize(
-    "hardware,tier,cache_hit,expected_map",
+    "hardware,cache_hit,expected_map",
     [
-        ("zhenwu_810e", "fast_sanity", False, True),
-        ("zhenwu_810e", "model_sanity", False, True),
-        ("zhenwu_810e", "model_sanity", True, False),
-        ("zhenwu_m890", "fast_sanity", False, False),
-        ("zhenwu_810e", "light_perf", False, False),
+        ("zhenwu_810e", False, True),
+        ("zhenwu_810e", True, False),
+        ("zhenwu_m890", False, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "model",
+    [
+        "Qwen/Qwen3.8-Flash-Next",
+        "T-HEAD/DeepSeek-V4.1-Flash-1017-W8A8-INT8",
     ],
 )
 def test_810e_offline_assets_map(
-    tmp_path, monkeypatch, hardware, tier, cache_hit, expected_map
+    tmp_path, monkeypatch, hardware, cache_hit, expected_map, model
 ):
     class LocalEntryNotFoundError(Exception):
         pass
@@ -1424,9 +1429,11 @@ def test_810e_offline_assets_map(
     snapshot_download = Mock(side_effect=None if cache_hit else LocalEntryNotFoundError)
 
     catalog = CI_DIR / "ppu_recipe_810e_checkpoints.json"
-    model = "Qwen/Qwen3.8-Flash-Next"
     entry = json.loads(catalog.read_text())[model]
-    checkpoint = tmp_path / "checkpoints/LLM/Qwen/v1" / entry["checkpoint_name"]
+    if "path" in entry:
+        checkpoint = tmp_path / "checkpoints" / entry["path"]
+    else:
+        checkpoint = tmp_path / "checkpoints/LLM/Qwen/v1" / entry["checkpoint_name"]
     checkpoint.mkdir(parents=True)
     (checkpoint / "config.json").write_text("{}")
     output = tmp_path / "assets.json"
@@ -1440,7 +1447,7 @@ def test_810e_offline_assets_map(
         "huggingface_hub.errors",
         SimpleNamespace(LocalEntryNotFoundError=LocalEntryNotFoundError),
     )
-    monkeypatch.setattr(sys, "argv", ["-", model, tier, str(catalog), str(output)])
+    monkeypatch.setattr(sys, "argv", ["-", model, str(catalog), str(output)])
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_cache"))
     monkeypatch.setenv("PPU_CI_RECIPE_HARDWARE", hardware)
     script = (CI_DIR / "ppu_e2e_recipe_sanity.sh").read_text()
